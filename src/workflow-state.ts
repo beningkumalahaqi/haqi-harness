@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SPECIALISTS, type SpecialistId } from "./agents.js";
 import { PATHS } from "./paths.js";
@@ -84,6 +84,25 @@ export interface WorkflowRecord {
   changedFiles: string[];
   /** Dirty files captured at routing, before implementation; reported changedFiles exclude these. */
   changedFilesBaseline?: string[];
+  /**
+   * Whether a git baseline could be captured (target was a git work tree at
+   * capture time). When false, changedFiles are reported as captured with no
+   * baseline diffing; stays false for the attempt even if `git init` runs later.
+   * Undefined on legacy records = diff as before.
+   */
+  baselineAvailable?: boolean;
+  /**
+   * Content hashes (sha256 hex of file bytes; "MISSING" when unreadable/absent)
+   * for changedFilesBaseline paths, captured alongside the baseline. Lets the
+   * final report include pre-dirty files the run modified or deleted.
+   */
+  changedFilesBaselineHashes?: Record<string, string>;
+  /** HEAD sha at verification time (omitted when target is not a git repo). */
+  verifiedHeadSha?: string;
+  /** sha256 over sorted `git status --porcelain` lines at verification time (empty-tree hash when clean/not a repo). */
+  verifiedTreeHash?: string;
+  /** ISO timestamp when the verification binding above was captured. */
+  verifiedAt?: string;
   checks: CheckResult[];
   browser?: BrowserResult;
   prUrl?: string;
@@ -170,9 +189,19 @@ export function transition(record: WorkflowRecord, next: WorkflowState, note?: s
 
 const WORKFLOW_LOCK_TIMEOUT_MS = 5_000;
 const WORKFLOW_LOCK_STALE_MS = 30_000;
+/** Write lock with mtime this far in the future is treated as stale (clock skew). */
+const WORKFLOW_LOCK_FUTURE_STALE_MS = 30_000;
+/** Run lock with mtime this far in the future is treated as stale (clock skew). */
+const WORKFLOW_RUNLOCK_FUTURE_STALE_MS = 60_000;
+const WORKFLOW_RUNLOCK_POLL_MS = 25;
+const WORKFLOW_RUNLOCK_HEARTBEAT_MS = 10_000;
 
 function workflowLockPath(): string {
   return join(PATHS.stateDir, "workflow.lock");
+}
+
+function workflowRunLockPath(): string {
+  return join(PATHS.stateDir, "workflow.runlock");
 }
 
 function sleepSync(ms: number): void {
@@ -183,47 +212,169 @@ function sleepSync(ms: number): void {
   }
 }
 
-function acquireWorkflowLock(): number {
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** First line of a lock file is the holder pid (best-effort; null when absent/unparseable). */
+function readLockPid(lockPath: string): number | null {
+  try {
+    const first = readFileSync(lockPath, "utf8").split("\n")[0]?.trim() ?? "";
+    const pid = Number.parseInt(first, 10);
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+function pidIsAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // ESRCH = no such process; EPERM = exists but not ours. Anything else: assume alive.
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+/**
+ * Stale = holder pid dead (regardless of age), mtime older than the stale
+ * window, or mtime implausibly in the future (clock skew). Returns null when
+ * the lock vanished between open and stat (caller retries immediately).
+ */
+function lockIsStale(lockPath: string, futureStaleMs: number): boolean | null {
+  let mtimeMs: number;
+  try {
+    mtimeMs = statSync(lockPath).mtimeMs;
+  } catch {
+    return null;
+  }
+  const pid = readLockPid(lockPath);
+  if (pid !== null && !pidIsAlive(pid)) return true;
+  const now = Date.now();
+  return now - mtimeMs > WORKFLOW_LOCK_STALE_MS || mtimeMs - now > futureStaleMs;
+}
+
+function lockFileHasToken(lockPath: string, token: string): boolean {
+  try {
+    return readFileSync(lockPath, "utf8").split("\n").map((line) => line.trim()).includes(token);
+  } catch {
+    return false;
+  }
+}
+
+/** Unlink only when the file still carries our token (never delete a breaker's lock). */
+function releaseLockFile(lockPath: string, token: string): void {
+  try {
+    if (lockFileHasToken(lockPath, token)) rmSync(lockPath, { force: true });
+  } catch {
+    /* best-effort cleanup */
+  }
+}
+
+interface AcquiredLock {
+  fd: number;
+  token: string;
+}
+
+function acquireWorkflowLock(): AcquiredLock {
   mkdirSync(PATHS.stateDir, { recursive: true });
   const lockPath = workflowLockPath();
+  const token = randomUUID();
   const deadline = Date.now() + WORKFLOW_LOCK_TIMEOUT_MS;
   for (;;) {
     try {
       const fd = openSync(lockPath, "wx");
       try {
-        writeFileSync(fd, `${process.pid}\n`);
+        writeFileSync(fd, `${process.pid}\n${token}\n`);
       } catch {
-        /* pid note is best-effort */
+        /* pid/token note is best-effort */
       }
-      return fd;
+      return { fd, token };
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      const stale = lockIsStale(lockPath, WORKFLOW_LOCK_FUTURE_STALE_MS);
+      if (stale === null) continue; // lock vanished between open and stat: retry immediately
+      if (stale) {
+        rmSync(lockPath, { force: true }); // stale lock from a dead writer: break it
+        continue;
+      }
       if (Date.now() >= deadline) {
         throw new Error(`Timed out after ${WORKFLOW_LOCK_TIMEOUT_MS}ms acquiring workflow lock at ${lockPath}; another writer may be stuck.`);
-      }
-      try {
-        if (Date.now() - statSync(lockPath).mtimeMs > WORKFLOW_LOCK_STALE_MS) {
-          rmSync(lockPath, { force: true }); // stale lock from a dead writer: break it
-          continue;
-        }
-      } catch {
-        continue; // lock vanished between open and stat: retry immediately
       }
       sleepSync(10);
     }
   }
 }
 
-function releaseWorkflowLock(fd: number): void {
+function releaseWorkflowLock(lock: AcquiredLock): void {
   try {
-    closeSync(fd);
+    closeSync(lock.fd);
   } catch {
     /* already closed */
   }
+  releaseLockFile(workflowLockPath(), lock.token);
+}
+
+/**
+ * Cross-process run lock: serializes whole workflow operations (start/resume/
+ * approve) across processes, unlike saveWorkflow's per-write lock. Acquired via
+ * wx with a token file (pid + random token + timestamp), polled for up to 5s;
+ * stale locks (dead pid, mtime >30s old, or mtime >60s in the future) are broken.
+ * The holder refreshes mtime by heartbeat while running so a legitimately long
+ * run is never mistaken for stale; a killed holder stops beating and its lock
+ * breaks once stale. Release unlinks only when the token still matches, so a
+ * stale-broken former holder never deletes the breaker's lock.
+ */
+export async function withWorkflowLock<T>(fn: () => Promise<T>): Promise<T> {
+  mkdirSync(PATHS.stateDir, { recursive: true });
+  const lockPath = workflowRunLockPath();
+  const token = randomUUID();
+  const content = `${process.pid}\n${token}\n${new Date().toISOString()}\n`;
+  const deadline = Date.now() + WORKFLOW_LOCK_TIMEOUT_MS;
+  for (;;) {
+    try {
+      const fd = openSync(lockPath, "wx");
+      try {
+        writeFileSync(fd, content);
+      } catch {
+        /* pid/token note is best-effort */
+      }
+      closeSync(fd);
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      const stale = lockIsStale(lockPath, WORKFLOW_RUNLOCK_FUTURE_STALE_MS);
+      if (stale === null) continue; // lock vanished between open and stat: retry immediately
+      if (stale) {
+        rmSync(lockPath, { force: true });
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `Timed out after ${WORKFLOW_LOCK_TIMEOUT_MS}ms acquiring workflow run lock at ${lockPath}; ` +
+            "another workflow run may be in progress (start/resume/approve are serialized across processes).",
+        );
+      }
+      await sleep(WORKFLOW_RUNLOCK_POLL_MS);
+    }
+  }
+  const heartbeat = setInterval(() => {
+    try {
+      if (lockFileHasToken(lockPath, token)) {
+        const now = new Date();
+        utimesSync(lockPath, now, now);
+      }
+    } catch {
+      /* best-effort */
+    }
+  }, WORKFLOW_RUNLOCK_HEARTBEAT_MS);
+  heartbeat.unref?.();
   try {
-    rmSync(workflowLockPath(), { force: true });
-  } catch {
-    /* best-effort cleanup */
+    return await fn();
+  } finally {
+    clearInterval(heartbeat);
+    releaseLockFile(lockPath, token);
   }
 }
 
@@ -236,11 +387,11 @@ function releaseWorkflowLock(fd: number): void {
  * Limitation: this only makes each individual write atomic/serialized. A
  * load→modify→save sequence spanning multiple processes can still lose updates
  * (last writer wins); callers needing read-modify-write atomicity must serialize
- * above this layer (WorkflowController's in-process mutex does so per-process).
+ * above this layer with withWorkflowLock (WorkflowController does).
  */
 export function saveWorkflow(record: WorkflowRecord): void {
   mkdirSync(PATHS.stateDir, { recursive: true });
-  const fd = acquireWorkflowLock();
+  const lock = acquireWorkflowLock();
   try {
     record.rev = (record.rev ?? 0) + 1;
     // Unique temp name per write so concurrent writers cannot clobber each other's temp file mid-write.
@@ -253,7 +404,7 @@ export function saveWorkflow(record: WorkflowRecord): void {
       throw err;
     }
   } finally {
-    releaseWorkflowLock(fd);
+    releaseWorkflowLock(lock);
   }
 }
 
@@ -306,6 +457,9 @@ function validateWorkflowRecord(value: unknown): WorkflowRecord {
   if (record.agent !== null && !(typeof record.agent === "string" && (SPECIALISTS as readonly string[]).includes(record.agent))) {
     throw corruptWorkflow(`agent must be null or a specialist (${SPECIALISTS.join(", ")}), got ${JSON.stringify(record.agent)}`);
   }
+  if (record.agent === null && record.state !== "idle" && record.state !== "routing") {
+    throw corruptWorkflow(`agent is null but state is ${record.state} (a specialist must be assigned before leaving routing)`);
+  }
   if (typeof record.routeReason !== "string") {
     throw corruptWorkflow("routeReason must be a string");
   }
@@ -315,11 +469,11 @@ function validateWorkflowRecord(value: unknown): WorkflowRecord {
   if (typeof record.targetCwd !== "string" || !record.targetCwd.trim()) {
     throw corruptWorkflow("targetCwd must be a non-empty string");
   }
-  if (typeof record.createdAt !== "string" || !record.createdAt.trim()) {
-    throw corruptWorkflow("createdAt must be a string");
+  if (typeof record.createdAt !== "string" || !record.createdAt.trim() || Number.isNaN(Date.parse(record.createdAt))) {
+    throw corruptWorkflow(`createdAt must be a valid date string, got ${JSON.stringify(record.createdAt)}`);
   }
-  if (typeof record.updatedAt !== "string" || !record.updatedAt.trim()) {
-    throw corruptWorkflow("updatedAt must be a string");
+  if (typeof record.updatedAt !== "string" || !record.updatedAt.trim() || Number.isNaN(Date.parse(record.updatedAt))) {
+    throw corruptWorkflow(`updatedAt must be a valid date string, got ${JSON.stringify(record.updatedAt)}`);
   }
   if (record.rev === undefined) {
     record.rev = 0; // pre-rev state files: start the counter at 0
@@ -332,6 +486,23 @@ function validateWorkflowRecord(value: unknown): WorkflowRecord {
   if (record.changedFilesBaseline !== undefined && !isStringArray(record.changedFilesBaseline)) {
     throw corruptWorkflow("changedFilesBaseline must be an array of strings when present");
   }
+  if (record.baselineAvailable !== undefined && typeof record.baselineAvailable !== "boolean") {
+    throw corruptWorkflow("baselineAvailable must be a boolean when present");
+  }
+  if (record.changedFilesBaselineHashes !== undefined) {
+    if (!isPlainObject(record.changedFilesBaselineHashes) || !Object.values(record.changedFilesBaselineHashes).every((v) => typeof v === "string")) {
+      throw corruptWorkflow("changedFilesBaselineHashes must be a string->string map when present");
+    }
+  }
+  if (record.verifiedHeadSha !== undefined && typeof record.verifiedHeadSha !== "string") {
+    throw corruptWorkflow("verifiedHeadSha must be a string when present");
+  }
+  if (record.verifiedTreeHash !== undefined && typeof record.verifiedTreeHash !== "string") {
+    throw corruptWorkflow("verifiedTreeHash must be a string when present");
+  }
+  if (record.verifiedAt !== undefined && (typeof record.verifiedAt !== "string" || Number.isNaN(Date.parse(record.verifiedAt)))) {
+    throw corruptWorkflow(`verifiedAt must be a valid date string when present, got ${JSON.stringify(record.verifiedAt)}`);
+  }
   for (const field of OPTIONAL_STRING_FIELDS) {
     if (record[field] !== undefined && typeof record[field] !== "string") {
       throw corruptWorkflow(`${field} must be a string when present`);
@@ -342,7 +513,7 @@ function validateWorkflowRecord(value: unknown): WorkflowRecord {
   }
   for (const [index, entry] of record.checks.entries()) {
     if (!isPlainObject(entry)) throw corruptWorkflow(`checks[${index}] must be an object`);
-    if (typeof entry.name !== "string") throw corruptWorkflow(`checks[${index}].name must be a string`);
+    if (typeof entry.name !== "string" || !entry.name.trim()) throw corruptWorkflow(`checks[${index}].name must be a non-empty string`);
     if (typeof entry.status !== "string" || !(CHECK_STATUSES as readonly string[]).includes(entry.status)) {
       throw corruptWorkflow(`checks[${index}].status must be one of ${CHECK_STATUSES.join(", ")}`);
     }
@@ -350,8 +521,8 @@ function validateWorkflowRecord(value: unknown): WorkflowRecord {
       throw corruptWorkflow(`checks[${index}].command must be a string or null`);
     }
     if (typeof entry.detail !== "string") throw corruptWorkflow(`checks[${index}].detail must be a string`);
-    if (entry.exitCode !== undefined && typeof entry.exitCode !== "number") {
-      throw corruptWorkflow(`checks[${index}].exitCode must be a number when present`);
+    if (entry.exitCode !== undefined && (typeof entry.exitCode !== "number" || !Number.isInteger(entry.exitCode))) {
+      throw corruptWorkflow(`checks[${index}].exitCode must be an integer when present`);
     }
   }
   if (!Array.isArray(record.history)) {
@@ -362,10 +533,18 @@ function validateWorkflowRecord(value: unknown): WorkflowRecord {
     if (typeof entry.state !== "string" || !Object.hasOwn(TRANSITIONS, entry.state)) {
       throw corruptWorkflow(`history[${index}].state is not a known workflow state`);
     }
-    if (typeof entry.at !== "string") throw corruptWorkflow(`history[${index}].at must be a string`);
+    if (typeof entry.at !== "string" || Number.isNaN(Date.parse(entry.at))) {
+      throw corruptWorkflow(`history[${index}].at must be a valid date string`);
+    }
     if (entry.note !== undefined && typeof entry.note !== "string") {
       throw corruptWorkflow(`history[${index}].note must be a string when present`);
     }
+  }
+  if (record.history.length === 0) {
+    throw corruptWorkflow("history must be non-empty");
+  }
+  if (record.history[record.history.length - 1]?.state !== record.state) {
+    throw corruptWorkflow(`history tail state ${JSON.stringify(record.history[record.history.length - 1]?.state)} does not match record state ${JSON.stringify(record.state)}`);
   }
   if (record.browser !== undefined) {
     if (!isPlainObject(record.browser)) throw corruptWorkflow("browser must be an object when present");
@@ -385,10 +564,7 @@ function validateWorkflowRecord(value: unknown): WorkflowRecord {
       throw corruptWorkflow(`config.${field} must be a boolean`);
     }
   }
-  if (record.config.mode === undefined) {
-    // Backward compat: pre-mode state files were implementation runs.
-    record.config.mode = "implement";
-  } else if (record.config.mode !== "implement" && record.config.mode !== "plan") {
+  if (record.config.mode !== "implement" && record.config.mode !== "plan") {
     throw corruptWorkflow(`config.mode must be "implement" or "plan", got ${JSON.stringify(record.config.mode)}`);
   }
   return record as WorkflowRecord;

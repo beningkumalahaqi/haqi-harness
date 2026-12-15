@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, constants, existsSync, mkdirSync, statSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { accessSync, constants, existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { BrowserResult } from "./workflow-state.js";
 import { PATHS } from "./paths.js";
@@ -17,15 +17,41 @@ export function browserWarranted(changedFiles: string[], task: string): boolean 
   return fileMatch || (taskMatch && changedFiles.length > 0);
 }
 
-function which(cmd: string): Promise<boolean> {
-  return new Promise((resolve) => execFile("which", [cmd], (err) => resolve(!err)));
+/**
+ * Resolve a bare command name ONCE via `which`, capturing the absolute path
+ * so every later exec uses that exact binary (no per-call PATH re-resolution
+ * TOCTOU where a swapped PATH entry could substitute a different program
+ * between the check and `open`/`snapshot`/`screenshot`/`close`).
+ * Synchronous spawn throws (e.g. ENOEXEC for a `which` binary without a
+ * usable exec format) are converted to null instead of escaping.
+ */
+function which(cmd: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    try {
+      execFile("which", [cmd], (err, stdout) => {
+        if (err) return resolve(null);
+        const resolved = (stdout ?? "").trim().split("\n")[0]?.trim() ?? "";
+        resolve(resolved && isAbsolute(resolved) ? resolved : null);
+      });
+    } catch {
+      resolve(null);
+    }
+  });
 }
 
 function run(cmd: string, args: string[], timeoutMs = 60_000): Promise<{ ok: boolean; out: string }> {
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) =>
-      resolve({ ok: !err, out: `${stdout ?? ""}${stderr ?? ""}`.trim().split("\n").slice(-30).join("\n") }),
-    );
+    try {
+      execFile(cmd, args, { timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) =>
+        resolve({ ok: !err, out: `${stdout ?? ""}${stderr ?? ""}`.trim().split("\n").slice(-30).join("\n") }),
+      );
+    } catch (err) {
+      // execFile can throw synchronously (ENOEXEC for a text file without a
+      // shebang, EACCES races, …) instead of reporting via the callback.
+      // Convert to a normal failure so callers return status:"failed"
+      // rather than crashing out of verify().
+      resolve({ ok: false, out: err instanceof Error ? err.message : String(err) });
+    }
   });
 }
 
@@ -57,10 +83,18 @@ async function resolveBrowserCmd(
       return { error: `Invalid HAQI_BROWSER_CMD "${cmd}": path does not exist, is not a file, or is not executable.` };
     }
   }
-  if (!(await which(cmd))) {
+  const resolved = await which(cmd);
+  if (!resolved) {
     return { error: `No interactive browser tool found (${cmd} not on PATH). Install it or set HAQI_BROWSER_CMD; code-inspection alone is not claimed as browser verification.` };
   }
-  return { cmd };
+  try {
+    accessSync(resolved, constants.X_OK);
+    if (!statSync(resolved).isFile()) throw new Error("not a file");
+  } catch {
+    return { error: `No interactive browser tool found (${cmd} not on PATH). Install it or set HAQI_BROWSER_CMD; code-inspection alone is not claimed as browser verification.` };
+  }
+  // Exec the resolved absolute path for every subcommand (see which()).
+  return { cmd: resolved };
 }
 
 /** Strip any userinfo so credentials never leak into persisted reasons/logs. */
@@ -86,7 +120,8 @@ function redactUserinfo(raw: string): string {
  * the CLI — never the raw input, whose embedded whitespace/control characters
  * the WHATWG parser would silently strip, creating a validator/downstream
  * parser differential. Embedded credentials and whitespace/control characters
- * are rejected outright; `file:` URLs must name an existing path.
+ * are rejected outright; `file:` URLs must name an existing regular file
+ * inside the target directory.
  */
 function resolveBrowserUrl(
   raw: string | undefined,
@@ -140,8 +175,27 @@ function resolveBrowserUrl(
     } catch {
       return { error: `Invalid HAQI_BROWSER_URL "${shown}": not a valid file path.`, invalid: true };
     }
-    if (!existsSync(filePath)) {
+    // Containment: the realpath (symlinks and `%2e%2e` dot-segments already
+    // normalized by the URL parser) must be a regular file INSIDE the target
+    // tree. Without this, `file:///etc/hosts` or a symlinked path inside the
+    // target would let the browser snapshot arbitrary local files outside
+    // the workspace being verified.
+    let realFile: string;
+    let realTarget: string;
+    let isRegularFile: boolean;
+    try {
+      realFile = realpathSync(filePath);
+      realTarget = realpathSync(targetCwd);
+      isRegularFile = statSync(realFile).isFile();
+    } catch {
       return { error: `Invalid HAQI_BROWSER_URL "${shown}": file does not exist.`, invalid: true };
+    }
+    if (!isRegularFile) {
+      return { error: `Invalid HAQI_BROWSER_URL "${shown}": file URL must name a regular file.`, invalid: true };
+    }
+    const rel = relative(realTarget, realFile);
+    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      return { error: `Invalid HAQI_BROWSER_URL "${shown}": file URL must be inside the target directory.`, invalid: true };
     }
   }
   return { url: parsed.href };
@@ -173,20 +227,36 @@ export const agentBrowserVerifier: BrowserVerifier = {
     try {
       const snap = await run(cmd, ["snapshot"]);
       if (!snap.ok) return { status: "failed", reason: `snapshot failed: ${snap.out}` };
-      let screenshotNote: string;
+      // "performed" must mean evidence was actually captured: a blank/empty
+      // snapshot (error page, SPA shell that never rendered, about:blank)
+      // is a failure, not a successful verification.
+      if (!snap.out.trim()) {
+        return { status: "failed", reason: `blank snapshot: browser returned an empty snapshot for ${url}.` };
+      }
+      let shot: string;
       try {
         mkdirSync(PATHS.logsDir, { recursive: true });
-        const shot = join(PATHS.logsDir, `browser-${Date.now()}-${randomUUID().slice(0, 8)}.png`);
+        shot = join(PATHS.logsDir, `browser-${Date.now()}-${randomUUID().slice(0, 8)}.png`);
         const screenshot = await run(cmd, ["screenshot", shot]);
-        screenshotNote = screenshot.ok
-          ? ` + screenshot ${shot}`
-          : `; screenshot failed: ${screenshot.out || "unknown error"}`;
+        if (!screenshot.ok) {
+          return { status: "failed", reason: `screenshot failed: ${screenshot.out || "unknown error"}` };
+        }
+        // Exit-ok is not evidence: the artifact must exist and be non-empty.
+        let shotSize = 0;
+        try {
+          shotSize = statSync(shot).size;
+        } catch {
+          shotSize = 0;
+        }
+        if (shotSize <= 0) {
+          return { status: "failed", reason: `screenshot missing or empty: ${shot}` };
+        }
       } catch (err) {
-        screenshotNote = `; screenshot failed: ${err instanceof Error ? err.message : String(err)}`;
+        return { status: "failed", reason: `screenshot failed: ${err instanceof Error ? err.message : String(err)}` };
       }
       return {
         status: "performed",
-        reason: `Opened ${url} and captured snapshot${screenshotNote}.`,
+        reason: `Opened ${url} and captured snapshot + screenshot ${shot}.`,
         observation: snap.out.slice(0, 2000),
       };
     } finally {
@@ -210,6 +280,7 @@ export const noBrowserVerifier: BrowserVerifier = {
  */
 export function changedFilesFromGit(targetCwd: string): Promise<string[]> {
   return new Promise((resolve) => {
+    try {
     execFile(
       "git",
       ["-C", targetCwd, "status", "--porcelain", "-z", "--untracked-files=all"],
@@ -232,5 +303,8 @@ export function changedFilesFromGit(targetCwd: string): Promise<string[]> {
         resolve(files);
       },
     );
+    } catch {
+      resolve([]);
+    }
   });
 }

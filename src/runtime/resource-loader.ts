@@ -1,4 +1,4 @@
-import { closeSync, existsSync, openSync, readSync, realpathSync, statSync, type Stats } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { createExtensionRuntime, type ResourceLoader, type Skill } from "@earendil-works/pi-coding-agent";
@@ -37,11 +37,20 @@ function safeStat(p: string): Stats | null {
   }
 }
 
-/** Read at most `maxBytes` from a regular file; null on any error (e.g. EACCES). */
+/**
+ * Read at most `maxBytes` from a regular file; null on any error (e.g. EACCES).
+ * TOCTOU-hardened: opened with O_NOFOLLOW where available (a symlinked
+ * context file fails the open), then fstatSync(fd) re-verifies on the open
+ * handle that it is a regular file within the size bound — a path swapped
+ * between the caller's stat/canonical checks and this open is rejected.
+ */
 function readBounded(file: string, maxBytes = 64 * 1024): string | null {
   let fd: number | undefined;
   try {
-    fd = openSync(file, "r");
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+    fd = openSync(file, flags);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) return null;
     const buf = Buffer.alloc(maxBytes);
     const bytes = readSync(fd, buf, 0, maxBytes, 0);
     return buf.subarray(0, bytes).toString("utf8");
@@ -122,7 +131,15 @@ export function loadTargetContextFiles(targetCwd: string, maxFiles = 3, maxChars
     }
     // Include the git repo root, then stop ascending past the repo boundary.
     // `.git` may be a directory (normal clone) or a file (worktree/submodule).
-    if (existsSync(join(dir, ".git"))) {
+    // lstat (not stat/exists): a dangling `.git` symlink still counts.
+    let hasGitMarker = false;
+    try {
+      lstatSync(join(dir, ".git"));
+      hasGitMarker = true;
+    } catch {
+      hasGitMarker = false;
+    }
+    if (hasGitMarker) {
       foundBoundary = true;
       break;
     }
@@ -177,10 +194,12 @@ export function createIsolatedResourceLoader(opts: {
 
   const loader: ResourceLoader = {
     getExtensions: () => ({ extensions: [], errors: [], runtime: extensionRuntime }),
-    getSkills: () => ({ skills, diagnostics: [] }),
+    // Sliced copies: callers must not be able to mutate loader state
+    // through the returned arrays.
+    getSkills: () => ({ skills: skills.slice(), diagnostics: [] }),
     getPrompts: () => ({ prompts: [], diagnostics: [] }),
     getThemes: () => ({ themes: [], diagnostics: [] }),
-    getAgentsFiles: () => ({ agentsFiles: contextFiles }),
+    getAgentsFiles: () => ({ agentsFiles: contextFiles.slice() }),
     getSystemPrompt: () => systemPrompt,
     getSystemPromptSource: () => undefined,
     getAppendSystemPrompt: () => [],

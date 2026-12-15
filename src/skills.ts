@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Skill, SkillFrontmatter } from "@earendil-works/pi-coding-agent";
 import { createSyntheticSourceInfo, parseFrontmatter } from "@earendil-works/pi-coding-agent";
@@ -18,20 +18,101 @@ const MAX_NAME_LENGTH = 100;
 const MAX_DESCRIPTION_LENGTH = 2000;
 const SKILL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
-function skillFromFile(filePath: string, baseDir: string): Skill | null {
+function warnSkipSkill(filePath: string, reason: string): void {
+  console.error(`[skills] skipping skill at ${filePath}: ${reason}`);
+}
+
+function readSkillContent(filePath: string): string | null {
   // lstat (not stat): symlinked SKILL.md files are rejected outright, and
   // oversize files are skipped before being read into memory.
   const st = lstatSync(filePath);
-  if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_SKILL_BYTES) return null;
-  const content = readFileSync(filePath, "utf8");
+  if (st.isSymbolicLink()) {
+    warnSkipSkill(filePath, "symlinked SKILL.md rejected");
+    return null;
+  }
+  if (!st.isFile()) {
+    warnSkipSkill(filePath, "not a regular file");
+    return null;
+  }
+  if (st.size > MAX_SKILL_BYTES) {
+    warnSkipSkill(filePath, `oversize (${st.size} bytes > ${MAX_SKILL_BYTES} bytes)`);
+    return null;
+  }
+  // Bounded read on an O_NOFOLLOW fd: a swap/growth after lstat can neither
+  // escape via a symlink nor read past the cap.
+  let fd: number | undefined;
+  try {
+    const noFollow = (constants as unknown as Record<string, unknown>)["O_NOFOLLOW"];
+    let flags = constants.O_RDONLY;
+    if (typeof noFollow === "number") flags |= noFollow;
+    fd = openSync(filePath, flags);
+    const fst = fstatSync(fd);
+    if (!fst.isFile()) {
+      warnSkipSkill(filePath, "not a regular file");
+      return null;
+    }
+    if (fst.size > MAX_SKILL_BYTES) {
+      warnSkipSkill(filePath, `oversize (${fst.size} bytes > ${MAX_SKILL_BYTES} bytes)`);
+      return null;
+    }
+    const buf = Buffer.alloc(MAX_SKILL_BYTES + 1);
+    let offset = 0;
+    while (offset < buf.length) {
+      const n = readSync(fd, buf, offset, buf.length - offset, null);
+      if (n === 0) break;
+      offset += n;
+    }
+    if (offset > MAX_SKILL_BYTES) {
+      warnSkipSkill(filePath, `oversize (>${MAX_SKILL_BYTES} bytes)`);
+      return null;
+    }
+    return buf.subarray(0, offset).toString("utf8");
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    warnSkipSkill(filePath, `cannot read (${typeof code === "string" ? code : "error"})`);
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore close failures */
+      }
+    }
+  }
+}
+
+function skillFromFile(filePath: string, baseDir: string): Skill | null {
+  const content = readSkillContent(filePath);
+  if (content === null) return null;
   const { frontmatter } = parseFrontmatter<SkillFrontmatter>(content);
-  if (!frontmatter || typeof frontmatter !== "object" || Array.isArray(frontmatter)) return null;
+  if (!frontmatter || typeof frontmatter !== "object" || Array.isArray(frontmatter)) {
+    warnSkipSkill(filePath, "missing or invalid frontmatter");
+    return null;
+  }
   const name = typeof frontmatter.name === "string" ? frontmatter.name.trim() : "";
   const rawDescription = typeof frontmatter.description === "string" ? frontmatter.description.trim() : "";
-  if (!name || name.length > MAX_NAME_LENGTH || !SKILL_NAME_RE.test(name) || !rawDescription) return null;
+  if (!name) {
+    warnSkipSkill(filePath, "missing skill name");
+    return null;
+  }
+  if (name.length > MAX_NAME_LENGTH) {
+    warnSkipSkill(filePath, `skill name too long (${name.length} > ${MAX_NAME_LENGTH} chars): ${name.slice(0, 32)}`);
+    return null;
+  }
+  if (!SKILL_NAME_RE.test(name)) {
+    warnSkipSkill(filePath, `invalid skill name "${name}" (must match ${SKILL_NAME_RE.source})`);
+    return null;
+  }
+  if (!rawDescription) {
+    warnSkipSkill(filePath, "missing skill description");
+    return null;
+  }
+  // Truncate by code point so a surrogate pair is never split at the boundary.
+  const descriptionPoints = Array.from(rawDescription);
   const description =
-    rawDescription.length > MAX_DESCRIPTION_LENGTH
-      ? rawDescription.slice(0, MAX_DESCRIPTION_LENGTH)
+    descriptionPoints.length > MAX_DESCRIPTION_LENGTH
+      ? descriptionPoints.slice(0, MAX_DESCRIPTION_LENGTH).join("")
       : rawDescription;
   return {
     name,
@@ -84,11 +165,12 @@ export function loadAgentSkills(agentId: AgentId): Skill[] {
   );
   const seen = new Set<string>();
   return candidates.filter((s) => {
-    if (seen.has(s.name)) {
+    const foldKey = s.name.toLowerCase();
+    if (seen.has(foldKey)) {
       console.error(`[skills] duplicate skill "${s.name}" at ${s.filePath} dropped (keeping first occurrence)`);
       return false;
     }
-    seen.add(s.name);
+    seen.add(foldKey);
     return true;
   });
 }

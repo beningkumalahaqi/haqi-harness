@@ -436,3 +436,115 @@ test("fix 8: possessive 'using <specialist>'s' is not explicit (other forms unaf
   assert.equal(classifyTask("using karpathy to fix typo").explicit, true);
   assert.equal(classifyTask("use karpathy's approach to fix typo").explicit, true);
 });
+
+// --- adversarial audit round 3 fixes ---
+
+test("round3 fix1: perf is linear on negated-signal and unclosed-quote floods", () => {
+  const negated = "don't " + "typo ".repeat(32000); // ~156KB, every hit negated
+  const t0 = Date.now();
+  classifyTask(negated);
+  assert.ok(Date.now() - t0 < 5000, `negated flood took ${Date.now() - t0}ms`);
+
+  const unclosed = "'a ".repeat(32000) + " typo"; // ~94KB of unclosed quotes
+  const t1 = Date.now();
+  classifyTask(unclosed);
+  assert.ok(Date.now() - t1 < 5000, `unclosed-quote flood took ${Date.now() - t1}ms`);
+});
+
+test("round3 fix2: signal negation is a bounded window; explicit negation stays clause-wide", () => {
+  const d = classifyTask("don't use pstack to fix typo");
+  assert.equal(d.agent, "karpathy");
+  assert.deepEqual(d.scores, { karpathy: 3, matt: 0, pstack: 0 });
+  assert.equal(d.explicit, false);
+
+  // Long-range negation still kills the explicit mention, but the typo after "to fix" scores.
+  const longNeg = classifyTask("do not under any circumstances whatsoever use pstack to fix typo");
+  assert.equal(longNeg.explicit, false);
+  assert.equal(longNeg.agent, "karpathy");
+
+  // but / then / em-dash are clause boundaries for signal suppression.
+  assert.equal(classifyTask("never use pstack but fix typo").agent, "karpathy");
+  assert.equal(classifyTask("don't use pstack then fix typo").agent, "karpathy");
+  assert.equal(classifyTask("don't redesign \u2014 fix typo").agent, "karpathy");
+  assert.equal(classifyTask("don't redesign \u2014 fix typo").scores.pstack, 0);
+
+  // Negation within the window still suppresses: "no(0) need1 for2 comprehensive3 redesign4".
+  const near = classifyTask("no need for comprehensive redesign, fix typo");
+  assert.equal(near.scores.pstack, 0);
+  assert.equal(near.agent, "karpathy");
+});
+
+test("round3 fix3: idiom split — never mind forgives mentions, suppresses signals; no doubt forgives signals", () => {
+  const mind = classifyTask("never mind redesign whole system, fix typo");
+  assert.equal(mind.agent, "karpathy");
+  assert.deepEqual(mind.scores, { karpathy: 3, matt: 0, pstack: 0 });
+
+  assert.equal(classifyTask("never mind, use pstack to fix typo").explicit, true);
+  assert.equal(classifyTask("never mind use pstack to fix typo").explicit, true);
+  assert.equal(classifyTask("never mind use pstack to fix typo").agent, "pstack");
+
+  const noDoubt = classifyTask("no doubt redesign the whole system");
+  assert.equal(noDoubt.agent, "pstack");
+  assert.equal(noDoubt.scores.pstack, 5);
+  assert.equal(classifyTask("without doubt redesign the whole system").agent, "pstack");
+});
+
+test("round3 fix4: signals score on quote-stripped text; lone backticked name after a verb counts", () => {
+  const quoted = classifyTask("'don't use pstack' fix typo");
+  assert.equal(quoted.agent, "karpathy");
+  assert.equal(quoted.scores.karpathy, 3);
+  assert.equal(quoted.explicit, false);
+  assert.equal(classifyTask('"don\'t use pstack" fix typo').agent, "karpathy");
+
+  const backticked = classifyTask("use `matt` fix typo");
+  assert.equal(backticked.agent, "matt");
+  assert.equal(backticked.explicit, true);
+  assert.equal(classifyTask("using `pstack` to fix typo").explicit, true);
+
+  // Whole quoted phrases still never count.
+  const phrase = classifyTask("`use pstack` is quoted in the ticket; fix typo");
+  assert.equal(phrase.explicit, false);
+  assert.equal(phrase.agent, "karpathy");
+});
+
+test("round3 fix5: NFKC/NFKD folding and extended homoglyphs", () => {
+  assert.equal(classifyTask("use \u03C0stack to fix typo").explicit, true); // π -> p
+  assert.equal(classifyTask("use \u03C0stack to fix typo").agent, "pstack");
+  assert.equal(classifyTask("use P\u0405TACK to fix typo").explicit, true); // Ѕ -> S
+  assert.equal(classifyTask("use p\u03C3tack to fix typo").explicit, true); // σ -> s
+  assert.equal(classifyTask("use m\u00E1tt to redesign whole system").agent, "matt"); // á -> a
+  assert.equal(classifyTask("use ma\u0301tt to fix typo").explicit, true); // decomposed á
+  assert.equal(classifyTask("use \uFF4D\uFF41\uFF54\uFF54 to fix typo").explicit, true); // fullwidth matt
+  assert.equal(classifyTask("fix \uFF54\uFF59\uFF50\uFF4F").agent, "karpathy"); // fullwidth typo
+  assert.ok(classifyTask("add e\u03B7dpoint for profiles").scores.matt >= 2); // η -> n ... endpoint
+});
+
+test("round3 fix6: derived stems signal without reopening bounded-stem false positives", () => {
+  for (const task of ["fix the wordings", "fix the paddings", "fix the spacings", "fix the colorings", "fix the colourings"]) {
+    assert.equal(classifyTask(task).agent, "karpathy", task);
+  }
+  assert.equal(classifyTask("perform extractions in the backend").scores.matt, 3);
+  assert.equal(classifyTask("add routings").scores.matt, 2);
+  assert.equal(classifyTask("add routings").clarificationNeeded, false);
+  assert.equal(classifyTask("do refactorings in the backend").scores.matt, 3);
+
+  // Exclusions from round 2 still hold.
+  assert.equal(classifyTask("implement backend API for colorado travel database").scores.karpathy, 0);
+  assert.equal(classifyTask("largely a typo fix").agent, "karpathy");
+  assert.equal(classifyTask("redesignate the label, fix typo").agent, "karpathy");
+});
+
+test("round3 fix7: version/domain dots are not clause breaks; domain names are not explicit mentions", () => {
+  const version = classifyTask("don't fix the v1.2 typo");
+  assert.equal(version.scores.karpathy, 0);
+  assert.equal(version.agent, "matt");
+  assert.equal(version.clarificationNeeded, true);
+
+  assert.equal(classifyTask("use pstack.io to fix typo").explicit, false);
+  assert.equal(classifyTask("use pstack.io to fix typo").agent, "karpathy");
+  assert.equal(classifyTask("use matt.example.com to fix typo").explicit, false);
+
+  const sentence = classifyTask("api v1.2 endpoint. use matt to fix typo");
+  assert.equal(sentence.explicit, true);
+  assert.equal(sentence.agent, "matt");
+});

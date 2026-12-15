@@ -1,13 +1,17 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // Isolation: HAQI_HOME must be set BEFORE any dist module is imported, because
 // src/paths.ts evaluates PATHS (state/logs/.pi-agent) at module load. Static
 // imports of dist modules would load PATHS first, so every dist import below
 // is dynamic and happens after this assignment (top-level await, ESM tests).
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const tmpDirs = [];
 function makeTmp(prefix) {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -21,7 +25,7 @@ process.env.HAQI_HOME = haqiHome;
 const { WorkflowController } = await import("../dist/workflow-controller.js");
 const { MockRunner } = await import("../dist/runtime/mock-runner.js");
 const { HarnessLogger } = await import("../dist/logger.js");
-const { createRecord, transition, loadWorkflow } = await import("../dist/workflow-state.js");
+const { createRecord, transition, loadWorkflow, saveWorkflow } = await import("../dist/workflow-state.js");
 const { defaultRunConfig } = await import("../dist/approvals.js");
 const verificationMod = await import("../dist/verification.js");
 const { discoverChecks, runVerification, verificationStatus } = verificationMod;
@@ -396,4 +400,200 @@ test("authorized PR creation rejects with blocker text when preview is not ready
       return true;
     },
   );
+});
+
+test("baseline: pre-existing dirty files are excluded from reported changedFiles", async () => {
+  let calls = 0;
+  const changedFiles = async () => (calls++ === 0 ? ["old.ts"] : ["old.ts", "new.ts"]);
+  // Baseline diffing only applies when the target is a git repo
+  // (baselineAvailable); tmpTarget() is not one, so inject the probe.
+  const c = controller(new MockRunner(), { changedFiles, isGitRepo: async () => true });
+  const rec = await c.start("Fix a typo", { targetCwd: tmpTarget() });
+  assert.equal(rec.agent, "karpathy");
+  assert.deepEqual(rec.changedFilesBaseline, ["old.ts"]);
+  assert.deepEqual(rec.changedFiles, ["new.ts"]);
+  assert.deepEqual(loadWorkflow().changedFiles, ["new.ts"]);
+});
+
+test("PR authorization is consumed synchronously: a second createPr is not authorized", async () => {
+  const rec = createRecord({ task: "x", targetCwd: tmpTarget(false), config: defaultRunConfig("karpathy", { targetCwd: "" }) });
+  rec.agent = "karpathy";
+  rec.state = "awaiting_manual_review";
+  rec.config.prAuthorized = true;
+  await assert.rejects(() => createPr(rec), /Not ready/);
+  assert.equal(rec.config.prAuthorized, false, "createPr must consume prAuthorized at entry, before any await");
+  await assert.rejects(() => createPr(rec), /not authorized/);
+});
+
+test("resume clears a stale persisted prAuthorized before anything else", async () => {
+  const c = controller(new MockRunner());
+  const rec = await c.start("Fix a typo", { targetCwd: tmpTarget() });
+  assert.equal(rec.state, "awaiting_manual_review");
+  const loaded = loadWorkflow();
+  loaded.config.prAuthorized = true;
+  saveWorkflow(loaded);
+  const resumed = await c.resume({});
+  assert.equal(resumed.state, "awaiting_manual_review");
+  assert.equal(resumed.config.prAuthorized, false);
+  assert.equal(loadWorkflow().config.prAuthorized, false, "cleared flag must be persisted, not just in memory");
+});
+
+test("resume --reverify re-runs verification in place at awaiting_manual_review", async () => {
+  let verifyCalls = 0;
+  const c = controller(new MockRunner(), {
+    verify: async () => {
+      verifyCalls++;
+      return [{ name: "test", command: "npm run test", status: "passed", detail: `run${verifyCalls}` }];
+    },
+  });
+  const rec = await c.start("Fix a typo", { targetCwd: tmpTarget() });
+  assert.equal(rec.state, "awaiting_manual_review");
+  assert.equal(rec.checks[0].detail, "run1");
+  const again = await c.resume({ reverify: true });
+  assert.equal(verifyCalls, 2, "reverify must re-run verification");
+  assert.equal(again.state, "awaiting_manual_review", "reverify stays at the review gate (no transition)");
+  assert.equal(again.checks[0].detail, "run2");
+});
+
+test("saveWorkflow lockfile: fresh lock times out after 5s; stale lock (>30s) is broken", () => {
+  // Subprocess with its OWN HAQI_HOME: PATHS is evaluated at import, so the
+  // in-process haqiHome cannot be repointed. The fresh-lock phase spins ~5s.
+  const lockHome = makeTmp("haqi-lock-");
+  const stateDir = join(lockHome, "state");
+  mkdirSync(stateDir, { recursive: true });
+  const lockPath = join(stateDir, "workflow.lock");
+  writeFileSync(lockPath, `${process.pid}\n`);
+  const child = () => {
+    const body = [
+      `const { createRecord, saveWorkflow, loadWorkflow } = await import(process.env.HAQI_TEST_STATE);`,
+      `const { defaultRunConfig } = await import(process.env.HAQI_TEST_APPROVALS);`,
+      `const rec = createRecord({ task: "x", targetCwd: process.env.HAQI_TEST_TARGET, config: defaultRunConfig("karpathy", { targetCwd: "" }) });`,
+      `try { saveWorkflow(rec); console.log(JSON.stringify({ ok: true, rev: loadWorkflow()?.rev ?? null })); }`,
+      `catch (e) { console.log(JSON.stringify({ ok: false, error: String(e?.message ?? e) })); }`,
+    ].join("\n");
+    const out = execFileSync(process.execPath, ["--input-type=module", "-e", body], {
+      encoding: "utf8",
+      timeout: 60_000,
+      env: {
+        ...process.env,
+        HAQI_HOME: lockHome,
+        HAQI_TEST_STATE: `file://${join(repoRoot, "dist", "workflow-state.js")}`,
+        HAQI_TEST_APPROVALS: `file://${join(repoRoot, "dist", "approvals.js")}`,
+        HAQI_TEST_TARGET: tmpTarget(false),
+      },
+    });
+    return JSON.parse(out.trim().split("\n").at(-1));
+  };
+  // Fresh lock: saveWorkflow must spin ~5s then throw, without clobbering state.
+  const fresh = child();
+  assert.equal(fresh.ok, false);
+  assert.match(fresh.error, /Timed out after 5000ms acquiring workflow lock/);
+  assert.equal(existsSync(lockPath), true, "fresh lock must not be broken by the timed-out writer");
+  // Stale lock (mtime >30s ago): broken immediately, save succeeds, lock released, rev=1.
+  const stale = new Date(Date.now() - 31_000);
+  utimesSync(lockPath, stale, stale);
+  const broken = child();
+  assert.equal(broken.ok, true, `stale-lock save should succeed, got ${JSON.stringify(broken)}`);
+  assert.equal(broken.rev, 1);
+  assert.equal(existsSync(lockPath), false, "lock must be released after a successful save");
+});
+
+test("createPr pins HEAD: rejects when HEAD moves after preview; pushes by SHA on the happy path", async () => {
+  const realGit = execFileSync(process.platform === "darwin" ? "/usr/bin/which" : "which", ["git"], { encoding: "utf8" }).trim();
+  const work = makeTmp("haqi-headpin-");
+  const repo = join(work, "repo");
+  const bare = join(work, "origin.git");
+  const shimDir = join(work, "shims");
+  mkdirSync(shimDir, { recursive: true });
+  const gitLog = join(work, "git.log");
+  const ghLog = join(work, "gh.log");
+  const headCount = join(work, "head-count");
+  const run = (args, cwd = repo) => execFileSync(realGit, ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+  execFileSync(realGit, ["init", "-b", "main", repo], { encoding: "utf8" });
+  run(["config", "user.email", "test@example.invalid"]);
+  run(["config", "user.name", "Test"]);
+  run(["config", "commit.gpgsign", "false"]);
+  writeFileSync(join(repo, "base.txt"), "base\n");
+  run(["add", "."]);
+  run(["commit", "-m", "base"]);
+  run(["checkout", "-b", "feature"]);
+  writeFileSync(join(repo, "change.txt"), "change\n");
+  run(["add", "."]);
+  run(["commit", "-m", "change"]);
+  const headSha = run(["rev-parse", "HEAD"]);
+  execFileSync(realGit, ["init", "--bare", bare], { encoding: "utf8" });
+  run(["remote", "add", "origin", bare]);
+  run(["push", "origin", "main"]); // previewPr fetches origin/main; bare must have it
+
+  // git shim: log argv; in "moved" mode, `rev-parse HEAD` calls after the
+  // first 3 return a bogus SHA. One previewPr makes exactly 3 plain
+  // `rev-parse HEAD` calls (start pin, verification-binding check, end pin),
+  // so the counter is reset before createPr and only its post-preview
+  // pin-check (4th call) sees the bogus SHA.
+  writeFileSync(
+    join(shimDir, "git"),
+    [
+      "#!/bin/sh",
+      `echo "$@" >> ${JSON.stringify(gitLog)}`,
+      `if [ "$3" = "rev-parse" ] && [ "$4" = "HEAD" ] && [ "$HAQI_HEAD_MODE" = "moved" ]; then`,
+      `  c=0; [ -f ${JSON.stringify(headCount)} ] && c=$(cat ${JSON.stringify(headCount)}); c=$((c+1)); echo "$c" > ${JSON.stringify(headCount)}`,
+      `  if [ "$c" -ge 4 ]; then echo "ffffffffffffffffffffffffffffffffffffffff"; exit 0; fi`,
+      "fi",
+      `exec ${JSON.stringify(realGit)} "$@"`,
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(shimDir, "gh"),
+    ["#!/bin/sh", `echo "$@" >> ${JSON.stringify(ghLog)}`, `echo "https://example.invalid/pr/1"`, ""].join("\n"),
+  );
+  chmodSync(join(shimDir, "git"), 0o755);
+  chmodSync(join(shimDir, "gh"), 0o755);
+
+  const makeRecord = () => {
+    const rec = createRecord({ task: "change thing", targetCwd: repo, config: defaultRunConfig("karpathy", { targetCwd: "" }) });
+    rec.agent = "karpathy";
+    rec.state = "awaiting_manual_review";
+    rec.plan = "PLAN";
+    rec.report = "REPORT";
+    rec.checks = [{ name: "test", command: "npm run test", status: "passed", detail: "ok" }];
+    // Verification binding (previewPr blocks without it): checks attest to
+    // this exact HEAD and clean-tree signature (sha256 of "" porcelain).
+    rec.verifiedHeadSha = headSha;
+    rec.verifiedTreeHash = createHash("sha256").update("").digest("hex"); // sha256("") = e3b0…b855 (clean tree)
+    rec.verifiedAt = new Date().toISOString();
+    rec.config.prAuthorized = true;
+    return rec;
+  };
+
+  const saved = { PATH: process.env.PATH, HAQI_HEAD_MODE: process.env.HAQI_HEAD_MODE };
+  try {
+    process.env.PATH = `${shimDir}:${saved.PATH}`;
+    // HEAD-moved case: preview is ready, but HEAD changes before push.
+    process.env.HAQI_HEAD_MODE = "moved";
+    rmSync(headCount, { force: true });
+    rmSync(ghLog, { force: true });
+    const recMoved = makeRecord();
+    const movedPreview = await previewPr(recMoved);
+    assert.equal(movedPreview.ready, true, `setup record must be PR-ready, blockers: ${JSON.stringify(movedPreview.blockers)}`);
+    assert.equal(movedPreview.headSha, headSha, "preview must pin the real HEAD sha");
+    rmSync(headCount, { force: true }); // createPr's own preview again gets 3 real calls; the 4th (pin check) lies
+    await assert.rejects(() => createPr(recMoved), /HEAD moved during PR creation/);
+    assert.equal(existsSync(ghLog), false, "gh must never run when HEAD moved");
+    // Happy path: push by pinned SHA (never symbolic HEAD), then gh creates the PR.
+    process.env.HAQI_HEAD_MODE = "normal";
+    writeFileSync(gitLog, "");
+    const recOk = makeRecord();
+    const { url } = await createPr(recOk);
+    assert.equal(url, "https://example.invalid/pr/1");
+    const log = readFileSync(gitLog, "utf8");
+    assert.ok(log.includes(`push -u origin ${headSha}:refs/heads/feature`), `push must pin the previewed SHA, git log:\n${log}`);
+    assert.equal(log.includes("HEAD:refs/heads/feature"), false, "push must never use symbolic HEAD");
+    assert.ok(existsSync(ghLog) && readFileSync(ghLog, "utf8").includes("pr create"), "fake gh must log the PR creation");
+    assert.equal(execFileSync(realGit, ["--git-dir", bare, "rev-parse", "refs/heads/feature"], { encoding: "utf8" }).trim(), headSha);
+  } finally {
+    process.env.PATH = saved.PATH;
+    if (saved.HAQI_HEAD_MODE === undefined) delete process.env.HAQI_HEAD_MODE;
+    else process.env.HAQI_HEAD_MODE = saved.HAQI_HEAD_MODE;
+  }
 });

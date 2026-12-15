@@ -19,7 +19,7 @@ export interface RouteDecision {
 
 const KARPATHY_SIGNALS: Array<[RegExp, number, string]> = [
   [/\b(?:typo\w*|one[- ]line|single\s+line\w*|tiny|(?<!non-)trivial\w*|quick\s+fix\w*|small\s+fix\w*|minor)\b/i, 3, "small/trivial scope"],
-  [/\b(?:icons?|spacing|margins?|padding|css|colou?rs?|label\s+text\w*|wording)\b/i, 3, "cosmetic/small UI tweak"],
+  [/\b(?:icons?|spacings?|margins?|paddings?|css|colou?rs?|colou?rings?|label\s+text\w*|wording\w*)\b/i, 3, "cosmetic/small UI tweak"],
   // Bare "rename" is not a cosmetic signal; only a rename of label/text/button/file/docs is.
   [/\brename\w*\b.{0,40}?\b(?:label|text|button|file|docs?|documentation)\b/i, 3, "rename of label/text/button/file"],
   [/\b(?:simpl\w*|minimi[sz]\w*|minimal\w*|less\s+ceremony|just)\b/i, 1, "minimal ceremony requested"],
@@ -40,8 +40,8 @@ const MATT_SIGNALS: Array<[RegExp, number, string]> = [
   [/\b(?:features?|implement\w*|backends?|apis?\b|endpoints?|databases?|db|data\s+flow\w*|business\s+logic\w*)\b/i, 2, "normal feature/backend work"],
   [/(?:\btdd\b|\btest\w*[- ](?:driven|first)\b|\btests?\s+first\b|\bregression\s+tests?\b|\bfailing\s+tests?\b)/i, 3, "TDD/regression-test focused"],
   [/\b(?:bug\s+fix\w*|fix\s+the\s+bug\w*|fix\s+bug\w*|regressions?|non[- ]trivial\w*)\b/i, 2, "bug fix needing regression tests"],
-  [/\b(?:refactor(?:s|ed|ing)?|restructur(?:e|es|ed|ing)?|extract(?:s|ed|ing|ion)?)\b/i, 1, "behavior-constrained refactoring"],
-  [/\b(?:add(?:s|ed|ing)?|build(?:s|ed|ing)?|creat(?:e|es|ed|ing|ion)?|develop(?:s|ed|ing|ment)?)\b.*\b(?:endpoints?|service(?:s|d|ing)?|modules?|handlers?|rout(?:e|es|ed|ing)?)\b/i, 2, "API/service implementation"],
+  [/\b(?:refactor(?:s|ed|ing|ings)?|restructur(?:e|es|ed|ing|ings)?|extract(?:s|ed|ing|ions?)?)\b/i, 1, "behavior-constrained refactoring"],
+  [/\b(?:add(?:s|ed|ing)?|build(?:s|ed|ing)?|creat(?:e|es|ed|ing|ions?)?|develop(?:s|ed|ing|ments?)?)\b.*\b(?:endpoints?|service(?:s|d|ing)?|modules?|handlers?|rout(?:e|es|ed|ing|ings)?)\b/i, 2, "API/service implementation"],
 ];
 
 // Bounded "auth": "authentication"/"authorization"/bare "auth", but not "author".
@@ -69,12 +69,17 @@ const HOMOGLYPHS: Record<string, string> = {
   "\u03C4": "t", "\u03C5": "u", "\u03C7": "x",
   "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0397": "H", "\u0399": "I", "\u039A": "K", "\u039C": "M",
   "\u039D": "N", "\u039F": "O", "\u03A1": "P", "\u03A4": "T", "\u03A5": "Y", "\u03A7": "X", "\u0396": "Z",
+  "\u03A0": "P", "\u03C0": "p", "\u03C3": "s", "\u03C2": "s", "\u03B7": "n", "\u03BC": "u", "\u03B8": "o", "\u0398": "O",
+  "\u0405": "S", "\u0454": "e", "\u0404": "E", "\u0131": "i", "\u017F": "s",
 };
 
-/** Zero-width chars removed; Cyrillic/Greek homoglyphs -> Latin; curly quotes/dashes -> ASCII; underscores -> spaces. */
+/** NFKC folds fullwidth/math alphanumerics; NFKD + mark stripping folds accents (mátt -> matt). */
 function normalizeTask(task: string): string {
   return task
+    .normalize("NFKC")
     .replace(/[\u200B-\u200D\u2060\uFEFF]/g, "")
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")
     .replace(/[^\x00-\x7F]/g, (ch) => HOMOGLYPHS[ch] ?? ch)
     .replace(/_/g, " ")
     .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'")
@@ -87,54 +92,189 @@ function normalizeTask(task: string): string {
 const EXPLICIT_NEG_RE = /\b(?:never|don'?t|do\s+not|not|without|whether|avoid|refrain\s+from)\b/gi;
 const SIGNAL_NEG_RE = /\b(?:never|don'?t|do\s+not|not|no|without|avoid|refrain\s+from)\b/gi;
 
-/** Start of the clause segment containing index `idx` (delimiters , . ; : ! ?; never before `minBound`). */
-function segmentStart(text: string, idx: number, minBound = 0): number {
-  let start = minBound;
-  for (let i = minBound; i < idx; i++) {
-    if (",.;:!?".includes(text.charAt(i))) start = i + 1;
+// Scoring runs on at most this many normalized chars; signals past the cap are ignored.
+const MAX_SCORED_CHARS = 50_000;
+// Signal suppression window: a negation suppresses hits within this many tokens after it, same segment.
+const SIGNAL_NEG_WINDOW = 6;
+
+interface WordToken { start: number; end: number; lower: string }
+
+function tokenize(text: string): WordToken[] {
+  const out: WordToken[] = [];
+  for (const m of text.matchAll(/[A-Za-z0-9]+(?:'[A-Za-z]+)?/g)) {
+    out.push({ start: m.index ?? 0, end: (m.index ?? 0) + m[0].length, lower: m[0].toLowerCase() });
   }
-  return start;
+  return out;
 }
 
-/** True if `prefix` contains a negation not part of an idiom ("never mind", "without doubt", "not only"). */
-function hasNonIdiomNegation(prefix: string, re: RegExp): boolean {
-  re.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(prefix)) !== null) {
-    const word = m[0].toLowerCase();
-    const rest = prefix.slice(m.index + m[0].length).toLowerCase();
-    if (word === "never" && /^\s+mind\b/.test(rest)) continue;
-    if (word === "without" && /^\s+doubt\b/.test(rest)) continue;
-    if (word === "not" && /^\s+only\b/.test(rest)) continue;
+function tokenIndexAt(tokens: WordToken[], pos: number): number {
+  let lo = 0, hi = tokens.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (tokens[mid]!.start <= pos) lo = mid + 1; else hi = mid;
+  }
+  return lo - 1;
+}
+
+/** Clause breaks at ,.;:!? — a dot between digits (v1.2) or before a letter (pstack.io, e.g.) is not one. */
+function isPunctBreak(text: string, i: number): boolean {
+  const ch = text.charAt(i);
+  if (ch === "," || ch === ";" || ch === ":" || ch === "!" || ch === "?") return true;
+  if (ch === ".") {
+    const prev = text.charAt(i - 1), next = text.charAt(i + 1);
+    if (prev >= "0" && prev <= "9" && next >= "0" && next <= "9") return false;
+    if (/[A-Za-z]/.test(next)) return false;
     return true;
   }
   return false;
 }
 
-/** Strip '...', "..." and `...` spans (apostrophes inside words, e.g. don't / possessives, are not quote delimiters). */
+/** Segment id per char position, built in one pass. Signal mode also breaks at but/then, spaced dashes, and "to" after a specialist name. */
+function buildSegmentAt(text: string, tokenBreakStarts?: ReadonlySet<number>): Int32Array {
+  const seg = new Int32Array(text.length + 1);
+  let current = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (tokenBreakStarts?.has(i)) current++;
+    seg[i] = current;
+    const ch = text.charAt(i);
+    if (isPunctBreak(text, i)) current++;
+    else if (tokenBreakStarts && ch === "-" && text.charAt(i - 1) === " " && text.charAt(i + 1) === " ") current++;
+  }
+  seg[text.length] = current;
+  return seg;
+}
+
+function signalBreakStarts(tokens: WordToken[]): Set<number> {
+  const starts = new Set<number>();
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (tok.lower === "but" || tok.lower === "then") starts.add(tok.start);
+    else if (tok.lower === "to" && i > 0 && ["karpathy", "matt", "pstack", "pocock"].includes(tokens[i - 1]!.lower)) starts.add(tok.start);
+  }
+  return starts;
+}
+
+interface NegEvent { start: number; end: number; endToken: number; segment: number }
+interface NegationIndex { segmentAt: Int32Array; tokens: WordToken[]; events: NegEvent[] }
+
+/**
+ * All non-idiom negations in one pass. Idioms differ by mode: mentions forgive
+ * "never mind"; signals forgive "without doubt"/"no doubt"/"not only" but treat
+ * "never mind X" as cancelling X, so it still suppresses X's signals.
+ */
+function buildNegationIndex(text: string, re: RegExp, mode: "signal" | "mention"): NegationIndex {
+  const tokens = tokenize(text);
+  const segmentAt = buildSegmentAt(text, mode === "signal" ? signalBreakStarts(tokens) : undefined);
+  const events: NegEvent[] = [];
+  const negRe = new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`);
+  for (const m of text.matchAll(negRe)) {
+    const start = m.index ?? 0;
+    const end = start + m[0].length;
+    const endToken = tokenIndexAt(tokens, end - 1);
+    if (endToken < 0) continue;
+    const word = m[0].toLowerCase().replace(/\s+/g, " ");
+    const next = tokens[endToken + 1];
+    const excepted = next !== undefined && segmentAt[next.start] === segmentAt[start] &&
+      ((word === "without" && next.lower === "doubt") ||
+        (word === "not" && next.lower === "only") ||
+        (mode === "signal" && word === "no" && next.lower === "doubt") ||
+        (mode === "mention" && word === "never" && next.lower === "mind"));
+    if (!excepted) events.push({ start, end, endToken, segment: segmentAt[start]! });
+  }
+  return { segmentAt, tokens, events };
+}
+
+/** True if an active negation ends at or before `pos`, in the same segment, within `maxTokenDistance` tokens of the token at `pos`. */
+function isSuppressed(idx: NegationIndex, pos: number, maxTokenDistance: number, minPos = 0): boolean {
+  const hitToken = tokenIndexAt(idx.tokens, pos);
+  if (hitToken < 0) return false;
+  let lo = 0, hi = idx.events.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (idx.events[mid]!.end <= pos) lo = mid + 1; else hi = mid;
+  }
+  const hitSegment = idx.segmentAt[pos] ?? 0;
+  for (let i = lo - 1; i >= 0; i--) {
+    const ev = idx.events[i]!;
+    if (ev.start < minPos) break;
+    if (hitToken - ev.endToken > maxTokenDistance) break;
+    if (ev.segment !== hitSegment) break;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Strip '...', "..." and `...` spans in one linear pass (input is normalized, so single-line).
+ * Apostrophes inside words (don't, possessives) are not delimiters. A lone backticked
+ * specialist name right after a routing verb ("use `matt`") keeps its name.
+ */
 function stripQuotedSpans(text: string): string {
-  return text.replace(/(?<![A-Za-z0-9])'(?:[^'\n]|'(?=[A-Za-z]))*'(?![A-Za-z0-9])|"[^"\n]*"|`[^`\n]*`/g, " ");
+  const src = text.replace(/\b(use|using|route(?:\s+to)?|assign(?:\s+to)?|let|have)\s+`(karpathy|matt(?:\s+pocock)?|pstack)`/gi, "$1 $2");
+  const dq: number[] = [], bt: number[] = [], aposBreaker: number[] = [];
+  for (let i = 0; i < src.length; i++) {
+    const c = src.charAt(i);
+    if (c === '"') dq.push(i);
+    else if (c === "`") bt.push(i);
+    else if (c === "'" && !/[A-Za-z]/.test(src.charAt(i + 1))) aposBreaker.push(i);
+  }
+  const skipPast = (arr: number[], p: number, pos: number): number => {
+    while (p < arr.length && arr[p]! <= pos) p++;
+    return p;
+  };
+  const out: string[] = [];
+  let last = 0, i = 0, pd = 0, pb = 0, pa = 0;
+  while (i < src.length) {
+    const c = src.charAt(i);
+    if (c === '"' || c === "`") {
+      const arr = c === '"' ? dq : bt;
+      const p = skipPast(arr, c === '"' ? pd : pb, i);
+      if (p < arr.length) {
+        const close = arr[p]!;
+        out.push(src.slice(last, i), " ");
+        last = close + 1;
+        i = close + 1;
+        if (c === '"') pd = p + 1; else pb = p + 1;
+        continue;
+      }
+    } else if (c === "'" && (i === 0 || !/[A-Za-z0-9]/.test(src.charAt(i - 1)))) {
+      pa = skipPast(aposBreaker, pa, i);
+      // First apostrophe not followed by a letter closes; followed by a digit it fails instead.
+      if (pa < aposBreaker.length && !/[0-9]/.test(src.charAt(aposBreaker[pa]! + 1))) {
+        const close = aposBreaker[pa]!;
+        out.push(src.slice(last, i), " ");
+        last = close + 1;
+        i = close + 1;
+        pa++;
+        continue;
+      }
+    }
+    i++;
+  }
+  out.push(src.slice(last));
+  return out.join("");
 }
 
 function detectConstraints(input: string): { constraints: string[]; explicitInText?: SpecialistId } {
-  const task = normalizeTask(input);
+  const task = normalizeTask(input).slice(0, MAX_SCORED_CHARS);
   const constraints: string[] = [];
   let explicitInText: SpecialistId | undefined;
 
   // Explicit specialist mentions: use/using, route to, assign (to), let/have <specialist> handle.
-  // Detection runs on a quote-stripped copy so quoted examples never count. A mention is negated
-  // if a negation word appears anywhere earlier in its clause segment (since the last , . ; : ! ?,
-  // and since the previous mention); idiom negations ("never mind" etc.) do not negate. The
-  // `using` form with a possessive name ("using karpathy's approach") is not explicit.
+  // Detection runs on a quote-stripped copy so quoted examples never count. A name directly
+  // followed by ".<letter>" (pstack.io) is a domain, not a mention. Mention negation is
+  // clause-wide (any earlier negation in the segment, since the previous mention); idiom
+  // negations ("never mind" etc.) do not negate. The `using` form with a possessive name
+  // ("using karpathy's approach") is not explicit.
   const explicitTask = stripQuotedSpans(task);
-  const explicitRe = /\b(use|using)\s+(karpathy|matt(?:\s+pocock)?|pstack)\b|\broute\w*\s+(?:(?:this\s+task|this|it|the\s+task)\s+)?to\s+(karpathy|matt(?:\s+pocock)?|pstack)\b|\bassign\w*\s+(?:(?:this\s+task|this|it)\s+)?(?:to\s+)?(karpathy|matt(?:\s+pocock)?|pstack)\b|\b(?:let|have)\s+(karpathy|matt(?:\s+pocock)?|pstack)\s+handle\b/gi;
+  const explicitRe = /\b(use|using)\s+(karpathy|matt(?:\s+pocock)?|pstack)\b(?!\.[A-Za-z])|\broute\w*\s+(?:(?:this\s+task|this|it|the\s+task)\s+)?to\s+(karpathy|matt(?:\s+pocock)?|pstack)\b(?!\.[A-Za-z])|\bassign\w*\s+(?:(?:this\s+task|this|it)\s+)?(?:to\s+)?(karpathy|matt(?:\s+pocock)?|pstack)\b(?!\.[A-Za-z])|\b(?:let|have)\s+(karpathy|matt(?:\s+pocock)?|pstack)\s+handle\b/gi;
+  const negIndex = buildNegationIndex(explicitTask, EXPLICIT_NEG_RE, "mention");
   let prevEnd = 0;
   for (const match of explicitTask.matchAll(explicitRe)) {
     const raw = match[2] ?? match[3] ?? match[4] ?? match[5];
     const idx = match.index ?? 0;
     if (raw) {
-      const prefix = explicitTask.slice(segmentStart(explicitTask, idx, prevEnd), idx);
-      const negated = hasNonIdiomNegation(prefix, EXPLICIT_NEG_RE);
+      const negated = isSuppressed(negIndex, idx, Number.POSITIVE_INFINITY, prevEnd);
       const afterName = explicitTask.slice(idx + match[0].length, idx + match[0].length + 2).toLowerCase();
       const possessiveUsing = match[1]?.toLowerCase() === "using" && afterName.startsWith("'s");
       if (!negated && !possessiveUsing) {
@@ -172,17 +312,20 @@ function detectConstraints(input: string): { constraints: string[]; explicitInTe
  * Classification/complexity/risk are derived from the task signals, not from the chosen agent.
  */
 export function classifyTask(task: string, explicitAgent?: SpecialistId): RouteDecision {
-  const text = normalizeTask(task);
+  const text = normalizeTask(task).slice(0, MAX_SCORED_CHARS);
+  // Signals score on quote-stripped text so quoted negations/examples cannot suppress or create hits.
+  const scoreText = stripQuotedSpans(text);
+  const negIndex = buildNegationIndex(scoreText, SIGNAL_NEG_RE, "signal");
   const scores: Record<SpecialistId, number> = { karpathy: 0, matt: 0, pstack: 0 };
   const hits: Record<SpecialistId, string[]> = { karpathy: [], matt: [], pstack: [] };
   const apply = (table: Array<[RegExp, number, string]>, agent: SpecialistId) => {
     for (const [re, w, label] of table) {
       const globalRe = new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`);
       let hit = false;
-      for (const m of text.matchAll(globalRe)) {
+      for (const m of scoreText.matchAll(globalRe)) {
         const at = m.index ?? 0;
-        // A hit preceded by a negation in its own clause segment does not count.
-        if (!hasNonIdiomNegation(text.slice(segmentStart(text, at), at), SIGNAL_NEG_RE)) {
+        // A hit within the negation window (same segment, next few tokens) does not count.
+        if (!isSuppressed(negIndex, at, SIGNAL_NEG_WINDOW)) {
           hit = true;
           break;
         }

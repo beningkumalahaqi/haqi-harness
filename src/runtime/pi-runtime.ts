@@ -125,19 +125,19 @@ interface FileId {
   dev: number;
   ino: number;
 }
-let cachedSecretFileIds: FileId[] | null = null;
+// Re-stat the isolated secret files on every guard call (2 stats, cheap):
+// auth/models may be created or recreated (login/rotation) after earlier
+// calls, and a forever-cache would miss hardlinks to the new inodes.
 function secretFileIds(): FileId[] {
-  if (cachedSecretFileIds && cachedSecretFileIds.length > 0) return cachedSecretFileIds;
   const ids: FileId[] = [];
   for (const p of [PATHS.authPath, PATHS.modelsPath]) {
     try {
       const st = statSync(p);
       ids.push({ dev: st.dev, ino: st.ino });
     } catch {
-      // not created yet; retry next call (don't cache the empty result)
+      // not created (yet); nothing to compare against this call
     }
   }
-  if (ids.length > 0) cachedSecretFileIds = ids;
   return ids;
 }
 
@@ -218,35 +218,191 @@ function patternDenial(pattern: string | undefined, contain: boolean): string | 
 
 /**
  * Never-allowed bash operations (enforced in code, not just prompt rules):
- * publishing/pushing/PR creation. The `git` alternative also tolerates
- * flag args between `git` and `push` (e.g. `git -C repo push`).
+ * publishing/pushing/PR creation. Detected by a deterministic token scan,
+ * NOT a regex over the command text: an ambiguously-quantified flag group
+ * (`git -a` repeated) is a ReDoS the agent could trigger synchronously in
+ * this guard, blocking even the prompt-timeout abort.
  */
-const FORBIDDEN_BASH_COMMAND =
-  /\b(?:git\s+(?:-\S+(?:\s+\S+)?\s+)*push|gh\s+pr\s+create|gh\s+release|npm\s+publish|docker\s+push)\b/;
+const FORBIDDEN_PAIRS = new Set([
+  "git push",
+  "gh release",
+  "npm publish",
+  "pnpm publish",
+  "yarn publish",
+  "cargo publish",
+  "docker push",
+  "twine upload",
+]);
+const FORBIDDEN_TRIPLES = new Set(["gh pr create", "yarn npm publish"]);
+/** Flag tokens that consume the following token as their value. */
+const PUBLISH_VALUE_FLAGS = new Set([
+  "-c",
+  "-C",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--config",
+  "--exec-path",
+  "--super-prefix",
+]);
+/** Hard bound on tokens examined per segment by the publish scan. */
+const MAX_PUBLISH_SCAN_TOKENS = 2000;
+const DECODE_PIPE_SHELLS = new Set(["sh", "bash", "python", "python3", "node"]);
+
+function tokenizeSegment(segment: string): string[] {
+  return segment.split(/[\s&()<>\"'`]+/).filter(Boolean);
+}
+
+/** Basename of the first meaningful token, unwrapping leading sudo/env. */
+function stageVerb(tokens: string[]): string | undefined {
+  const meaningful = tokens.filter((t) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(t));
+  let word = meaningful[0]?.replace(/^\(+/, "");
+  if (word && /^(sudo|env)$/.test(word.replace(/.*\//, "")) && meaningful.length > 1) {
+    word = meaningful[1]!.replace(/^\(+/, "");
+  }
+  return word?.replace(/.*\//, "");
+}
+
+/**
+ * Scan one segment's tokens for a never-allowed operation. Linear walk:
+ * skip leading env assignments and sudo/env wrappers, drop flag tokens
+ * (consuming the next token too for known value-flags like `-c`), then
+ * check consecutive cleaned token pairs/triples. Returns the matched
+ * operation text, or null. Bounded to MAX_PUBLISH_SCAN_TOKENS.
+ */
+function forbiddenPublishMatch(tokens: string[]): string | null {
+  const cleaned: string[] = [];
+  const limit = Math.min(tokens.length, MAX_PUBLISH_SCAN_TOKENS);
+  let i = 0;
+  while (i < limit) {
+    const t = tokens[i]!;
+    const base = t.replace(/^\(+/, "").replace(/.*\//, "");
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) || base === "sudo" || base === "env") {
+      i++;
+      continue;
+    }
+    break;
+  }
+  for (; i < limit; i++) {
+    const t = tokens[i]!;
+    if (t.startsWith("-")) {
+      if (PUBLISH_VALUE_FLAGS.has(t)) i++;
+      continue;
+    }
+    cleaned.push(t.replace(/.*\//, "").toLowerCase());
+  }
+  for (let j = 0; j < cleaned.length; j++) {
+    const triple = cleaned.slice(j, j + 3).join(" ");
+    if (j + 2 < cleaned.length && FORBIDDEN_TRIPLES.has(triple)) return triple;
+    const pair = cleaned.slice(j, j + 2).join(" ");
+    if (j + 1 < cleaned.length && FORBIDDEN_PAIRS.has(pair)) return pair;
+  }
+  return null;
+}
+
+/** True when a `base64` stage pipes into a shell/interpreter stage. */
+function decodePipeShellDenial(joined: string): boolean {
+  const verbs = joined.split("|").map((stage) => stageVerb(tokenizeSegment(stage)));
+  const base64At = verbs.indexOf("base64");
+  if (base64At === -1) return false;
+  return verbs.slice(base64At + 1).some((v) => v !== undefined && DECODE_PIPE_SHELLS.has(v));
+}
+
+const INTERPRETER_VERBS = new Set(["python", "python3", "perl", "ruby", "node"]);
+const INTERPRETER_SECRET_SUBSTRINGS = [".env", "auth", ".pi-agent", "credential"];
+
+/**
+ * Produce the text the scan sees: a "joined" command where shell word
+ * splitting tricks are undone — backslash-newline and backslash escapes
+ * removed, quote characters adjacent to word/path characters deleted
+ * (`cat .''env` -> `cat .env`, `".pi-""agent"` -> `.pi-agent`), `$IFS`
+ * blanked, and `$VAR`/`${VAR}`/`${VAR:-def}`/`${VAR-def}` expanded for the
+ * vars that commonly prefix secret paths. This is scan-only normalization;
+ * the original command is what executes if it passes.
+ */
+function joinCommandForScan(command: string): string {
+  const adjacentClass = /[A-Za-z0-9_?$*.\-/]/;
+  let unquoted = "";
+  const flat = command.replace(/\\\r?\n/g, "").replace(/\\(.)/g, "$1").replace(/\$\{?IFS\}?/gi, " ");
+  for (let i = 0; i < flat.length; i++) {
+    const ch = flat[i]!;
+    if (
+      (ch === "'" || ch === '"') &&
+      ((i > 0 && adjacentClass.test(flat[i - 1]!)) || (i + 1 < flat.length && adjacentClass.test(flat[i + 1]!)))
+    ) {
+      continue;
+    }
+    unquoted += ch;
+  }
+  const scanEnv: Record<string, string> = {
+    HOME: homedir(),
+    PI_CODING_AGENT_DIR: PATHS.agentDir,
+  };
+  if (process.env.HAQI_HOME) scanEnv.HAQI_HOME = expandHome(process.env.HAQI_HOME.trim());
+  const lookup = (name: string): string | undefined => scanEnv[name];
+  let expanded = unquoted.replace(
+    /\$\{(HOME|PI_CODING_AGENT_DIR|HAQI_HOME)((?::-|-)([^}]*))?\}/g,
+    (m, name: string, _op: string | undefined, def: string | undefined) => lookup(name) ?? def ?? m,
+  );
+  expanded = expanded.replace(/\$(HOME|PI_CODING_AGENT_DIR|HAQI_HOME)\b/g, (m, name: string) => lookup(name) ?? m);
+  return expanded;
+}
+
+/** Glob segment that can only match `.pi-agent` (e.g. a `.pi-age*` segment before a `.json` file). */
+function isSecretGlobPath(clean: string): boolean {
+  const segments = clean.split(/[\\/]+/).filter(Boolean);
+  return segments.some((seg, idx) => {
+    if (!seg.includes("*")) return false;
+    const prefix = seg.slice(0, seg.indexOf("*"));
+    if (prefix.length < 4 || !".pi-agent".startsWith(prefix)) return false;
+    return idx < segments.length - 1 || segments[segments.length - 1]!.endsWith(".json");
+  });
+}
 
 /**
  * Denylist scan for bash commands. Bash cannot be fully contained without
  * a sandbox (interpreters/redirects can reach anything the user can), so
  * this is defense-in-depth: deny never-allowed operations and any command
  * referencing a secret-looking or hardlinked-secret path token.
+ *
+ * Residual (accepted): arbitrary interpreters/decoders can still construct
+ * secret paths dynamically (chr()/string building, `python -c` file reads,
+ * `openssl … | sh`, variables built by concatenation, inline aliases, …).
+ * The scan closes the direct forms — quote-concat, parameter expansion,
+ * globs, dynamic command words, decode-pipe-shell, inline-code secret
+ * references — but cannot close the class. Remaining layers are the env
+ * scrub in guardBash's spawnHook (no credentials reach the child) and the
+ * prompt rules. A real fix requires OS-level sandboxing of bash.
  */
 function bashCommandDenial(command: string, cwd: string): string | null {
-  // Expand the env vars that commonly prefix secret paths so token checks
-  // see real paths, and undo shell escaping / $IFS joins for the scan.
-  const expandVar = (_m: string, name: string) => (name === "HOME" ? homedir() : PATHS.agentDir);
-  const scan = command
-    .replace(/\$\{(HOME|PI_CODING_AGENT_DIR)\}/g, expandVar)
-    .replace(/\$(HOME|PI_CODING_AGENT_DIR)\b/g, expandVar);
-  const deescaped = scan.replace(/\\(.)/g, "$1").replace(/\$\{?IFS\}?/gi, " ");
-  const forbidden = deescaped.match(FORBIDDEN_BASH_COMMAND);
-  if (forbidden) {
-    return `Access denied: bash command matches a never-allowed operation ("${forbidden[0]}"). This harness never pushes, publishes, or creates PRs/releases — stop after reporting for manual review.`;
+  const joined = joinCommandForScan(command);
+  if (decodePipeShellDenial(joined)) {
+    return `Access denied: bash command pipes decoded output into a shell/interpreter. Decoding into sh/bash/python/node is never allowed here.`;
   }
   // Scan per command segment so the echo/printf exemption below applies to
   // the segment that actually echoes, not a chained earlier command.
-  for (const segment of deescaped.split(/&&|\|\||[;|]/)) {
-    const tokens = segment.split(/[\s&()<>\"'`]+/).filter(Boolean);
-    const verb = tokens.find((t) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(t))?.replace(/.*\//, "");
+  for (const segment of joined.split(/&&|\|\||[;|]/)) {
+    const tokens = tokenizeSegment(segment);
+    const forbidden = forbiddenPublishMatch(tokens);
+    if (forbidden) {
+      return `Access denied: bash command matches a never-allowed operation ("${forbidden}"). This harness never pushes, publishes, or creates PRs/releases — stop after reporting for manual review.`;
+    }
+    const meaningful = tokens.filter((t) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(t));
+    let commandWord = meaningful[0]?.replace(/^\(+/, "");
+    if (commandWord && /^(sudo|env)$/.test(commandWord.replace(/.*\//, "")) && meaningful.length > 1) {
+      commandWord = meaningful[1]!.replace(/^\(+/, "");
+    }
+    const verb = commandWord?.replace(/.*\//, "");
+    if (commandWord?.startsWith("$")) {
+      return `Access denied: bash command uses a dynamic command word ("${commandWord}"). Run the command by its literal name.`;
+    }
+    // Inline interpreter code referencing secret-ish strings (post-join).
+    if (verb && INTERPRETER_VERBS.has(verb) && tokens.some((t) => t === "-c" || t === "-e")) {
+      const lower = segment.toLowerCase();
+      if (INTERPRETER_SECRET_SUBSTRINGS.some((s) => lower.includes(s))) {
+        return `Access denied: bash inline interpreter code references a secret-looking path. Credential/secret files are never exposed to the agent.`;
+      }
+    }
     for (const token of tokens) {
       // Normalize VAR=value and --flag=value tokens to their value part.
       const clean = token.replace(/[,]+$/, "").replace(/^[A-Za-z_][A-Za-z0-9_]*=/, "").replace(/^--?[A-Za-z0-9_-]*=/, "");
@@ -259,7 +415,7 @@ function bashCommandDenial(command: string, cwd: string): string | null {
       ) {
         continue;
       }
-      if (isSecretLookingPath(clean)) {
+      if (isSecretLookingPath(clean) || clean.includes(".pi-agent") || isSecretGlobPath(clean)) {
         return `Access denied: bash command references secret-looking path "${clean}". Credential/secret files are never exposed to the agent.`;
       }
       const resolved = resolveToolPath(clean, cwd);
@@ -413,12 +569,21 @@ function guardWrite(targetCwd: string) {
 function guardBash(targetCwd: string) {
   const base = createBashToolDefinition(targetCwd, {
     // Pin cwd/env regardless of session ctx: bash always runs in the
-    // target project with the isolated agent dir.
-    spawnHook: (spawnCtx) => ({
-      ...spawnCtx,
-      cwd: targetCwd,
-      env: { ...spawnCtx.env, PI_CODING_AGENT_DIR: PATHS.agentDir },
-    }),
+    // target project with the isolated agent dir. Child env is an
+    // ALLOWLIST only — provider keys (*_API_KEY, HAQI_*, AWS_*, GH_TOKEN,
+    // GITHUB_TOKEN, …) must never reach the shell, where `env`/`printenv`
+    // or any interpreter could exfiltrate them into tool output. The SDK
+    // injects PI_SESSION_*/PI_PROVIDER/etc. into spawnCtx.env BEFORE this
+    // hook runs, so preserve any PI_* keys already present.
+    spawnHook: (spawnCtx) => {
+      const allowed = new Set(["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "SHELL", "TMPDIR"]);
+      const env: Record<string, string> = {};
+      for (const [k, v] of Object.entries(spawnCtx.env)) {
+        if (v !== undefined && (allowed.has(k) || k.startsWith("PI_"))) env[k] = v;
+      }
+      env.PI_CODING_AGENT_DIR = PATHS.agentDir;
+      return { ...spawnCtx, cwd: targetCwd, env };
+    },
   });
   return defineTool({
     ...base,
@@ -584,14 +749,43 @@ export class PiSdkRunner implements SpecialistRunner {
       const timeoutMs = promptTimeoutMs();
       if (timeoutMs > 0) {
         let timer: ReturnType<typeof setTimeout> | undefined;
+        let timedOut = false;
+        let promptSettled = false;
+        let promptSettledPromise: Promise<void> | undefined;
         try {
+          const promptPromise = session.prompt(prompt);
+          // If the timeout wins, the prompt may reject later; attach a
+          // catch now so the losing promise never surfaces as unhandled,
+          // and track its settlement for the post-timeout grace below.
+          promptPromise.catch(() => undefined);
+          promptSettledPromise = promptPromise.then(
+            () => {
+              promptSettled = true;
+            },
+            () => {
+              promptSettled = true;
+            },
+          );
           await Promise.race([
-            session.prompt(prompt),
+            promptPromise,
             new Promise<never>((_resolve, reject) => {
               timer = setTimeout(() => {
+                timedOut = true;
                 void (async () => {
+                  // Abort, but only wait a 10s grace for it: SDK abort()
+                  // awaits idle, so a hung/signal-ignoring tool would
+                  // otherwise block this rejection (and the run mutex)
+                  // forever. The timeout error is authoritative either way.
                   try {
-                    await session.abort();
+                    const aborting = session.abort().catch(() => undefined);
+                    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+                    await Promise.race([
+                      aborting,
+                      new Promise<void>((resolveGrace) => {
+                        graceTimer = setTimeout(resolveGrace, 10_000);
+                      }),
+                    ]);
+                    if (graceTimer !== undefined) clearTimeout(graceTimer);
                   } catch {
                     // best effort; the timeout error below is authoritative
                   }
@@ -604,6 +798,28 @@ export class PiSdkRunner implements SpecialistRunner {
               }, timeoutMs);
             }),
           ]);
+        } catch (err) {
+          if (timedOut && promptSettledPromise) {
+            // The race rejected after the 10s abort grace; wait up to 5s
+            // more (15s total grace) for the losing prompt to settle so
+            // the run mutex is not released over a zombie still running
+            // tools. session.dispose() in the outer finally runs after
+            // this, either way.
+            let settleTimer: ReturnType<typeof setTimeout> | undefined;
+            await Promise.race([
+              promptSettledPromise,
+              new Promise<void>((resolveSettle) => {
+                settleTimer = setTimeout(resolveSettle, 5_000);
+              }),
+            ]);
+            if (settleTimer !== undefined) clearTimeout(settleTimer);
+            if (!promptSettled) {
+              throw new Error(
+                `${err instanceof Error ? err.message : String(err)} The prompt did not settle within the 15s grace period; disposing the session while it may still be running.`,
+              );
+            }
+          }
+          throw err;
         } finally {
           if (timer !== undefined) clearTimeout(timer);
         }

@@ -1,3 +1,8 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
 import type { SpecialistId } from "./agents.js";
 import { defaultRunConfig, type RunOptions } from "./approvals.js";
 import { browserWarranted, changedFilesFromGit, type BrowserVerifier } from "./browser.js";
@@ -10,6 +15,7 @@ import {
   loadWorkflow,
   saveWorkflow,
   transition,
+  withWorkflowLock,
   type WorkflowRecord,
 } from "./workflow-state.js";
 
@@ -20,6 +26,32 @@ export interface ControllerDeps {
   /** Injectable for tests. */
   verify?: (cwd: string, opts: { allowE2e?: boolean }) => Promise<WorkflowRecord["checks"]>;
   changedFiles?: (cwd: string) => Promise<string[]>;
+  /**
+   * Injectable git-availability probe for the baseline. Defaults to
+   * `git -C <cwd> rev-parse --is-inside-work-tree`. When false, no baseline
+   * diffing is applied (baselineAvailable=false persisted). An explicitly
+   * provided probe always wins; when only changedFiles is injected (fakes),
+   * the capture is trusted as git-backed (available=true).
+   */
+  isGitRepo?: (cwd: string) => Promise<boolean>;
+}
+
+/** Default baseline probe: true only inside a git work tree. */
+function defaultIsGitRepo(cwd: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    execFile("git", ["-C", cwd, "rev-parse", "--is-inside-work-tree"], { timeout: 10_000, maxBuffer: 64 * 1024 }, (err, stdout) =>
+      resolve(!err && stdout.trim() === "true"),
+    );
+  });
+}
+
+/** Run a git command in cwd; resolves stdout, or null on any error (never throws). */
+function execGit(cwd: string, args: string[]): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile("git", ["-C", cwd, ...args], { timeout: 30_000, maxBuffer: 10 * 1024 * 1024 }, (err, stdout) =>
+      resolve(err ? null : (stdout ?? "")),
+    );
+  });
 }
 
 /**
@@ -32,15 +64,15 @@ export class WorkflowController {
   constructor(private deps: ControllerDeps) {}
 
   /**
-   * In-process mutex (promise chain): start/resume/approvePlanAndContinue on one
-   * controller instance run strictly serially, so concurrent callers (e.g.
-   * Promise.all resume) cannot both load-and-continue the same persisted
-   * workflow. Public entry points wrap private *Impl methods; internal paths
-   * call the Impls directly so the lock is never re-entered (no deadlock).
-   * Limitation: per-process only — cross-process read-modify-write atomicity
-   * still relies on saveWorkflow's lockfile around each individual write.
+   * Serialization for public entry points (outermost → innermost):
+   * 1. AsyncLocalStorage re-entry guard (nested public calls from a runner/
+   *    verifier callback throw instead of deadlocking behind the run lock).
+   * 2. Cross-process run lock (withWorkflowLock) — whole-operation atomicity.
+   * 3. In-process mutex (promise chain) for same-process queueing.
+   * Internal paths call the private *Impl methods directly, never the publics.
    */
   private tail: Promise<void> = Promise.resolve();
+  private workflowAls = new AsyncLocalStorage<boolean>();
 
   private exclusive<T>(fn: () => Promise<T>): Promise<T> {
     const result = this.tail.then(fn);
@@ -49,6 +81,13 @@ export class WorkflowController {
       () => undefined,
     );
     return result;
+  }
+
+  private runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.workflowAls.getStore()) {
+      return Promise.reject(new Error("re-entrant workflow call from within a runner/verifier callback is not supported"));
+    }
+    return withWorkflowLock(() => this.workflowAls.run(true, () => this.exclusive(fn)));
   }
 
   private save(record: WorkflowRecord, note?: string): void {
@@ -70,6 +109,7 @@ export class WorkflowController {
   private fail(record: WorkflowRecord, err: unknown): never {
     const message = err instanceof Error ? err.message : String(err);
     record.error = message;
+    let saveFailure: unknown;
     try {
       if (record.state !== "failed") {
         this.go(record, "failed", message);
@@ -77,9 +117,19 @@ export class WorkflowController {
         this.save(record, message);
       }
     } catch {
-      record.updatedAt = new Date().toISOString();
-      record.history.push({ state: record.state, at: record.updatedAt, note: `failed: ${message}` });
-      this.save(record, message);
+      try {
+        record.updatedAt = new Date().toISOString();
+        record.history.push({ state: record.state, at: record.updatedAt, note: `failed: ${message}` });
+        this.save(record, message);
+      } catch (second) {
+        saveFailure = second; // e.g. write lock unavailable: disk may stay mid-state (acceptable)
+      }
+    }
+    if (saveFailure !== undefined) {
+      // Never mask the original cause behind a persist failure (no 15s triple timeout surfacing).
+      const saveMessage = saveFailure instanceof Error ? saveFailure.message : String(saveFailure);
+      const wrapped = new Error(`${message} (also failed to persist failure state: ${saveMessage})`, { cause: saveFailure });
+      throw wrapped;
     }
     throw err;
   }
@@ -97,6 +147,11 @@ export class WorkflowController {
     record.browser = undefined;
     record.changedFiles = [];
     record.changedFilesBaseline = undefined;
+    record.changedFilesBaselineHashes = undefined;
+    record.baselineAvailable = undefined;
+    record.verifiedHeadSha = undefined;
+    record.verifiedTreeHash = undefined;
+    record.verifiedAt = undefined;
     record.prUrl = undefined;
   }
 
@@ -112,6 +167,9 @@ export class WorkflowController {
     record.checks = [];
     record.browser = undefined;
     record.changedFiles = [];
+    record.verifiedHeadSha = undefined;
+    record.verifiedTreeHash = undefined;
+    record.verifiedAt = undefined;
     record.prUrl = undefined;
     record.error = undefined;
     record.config.prAuthorized = false;
@@ -123,18 +181,98 @@ export class WorkflowController {
     }
   }
 
-  /** Reported changed files = current dirty files minus the routing-time baseline (by path). */
-  private diffVsBaseline(record: WorkflowRecord, current: string[]): string[] {
-    const baseline = new Set(record.changedFilesBaseline ?? []);
-    return current.filter((file) => !baseline.has(file));
+  /**
+   * Reported changed files vs the routing-time baseline (union of: paths only
+   * in the final capture, baseline paths missing from the final capture
+   * (deleted/restored), and common paths whose content hash changed since
+   * baseline — so pre-dirty files the run edits/deletes are still reported).
+   * When baselineAvailable===false (target was not a git repo at capture) the
+   * final capture is reported as-is, for this attempt.
+   */
+  private reportedChangedFiles(record: WorkflowRecord, current: string[], currentHashes?: Record<string, string>): string[] {
+    if (record.baselineAvailable === false) return [...current];
+    const baseline = record.changedFilesBaseline ?? [];
+    const baselineSet = new Set(baseline);
+    const baselineHashes = record.changedFilesBaselineHashes;
+    const reported: string[] = [];
+    const seen = new Set<string>();
+    for (const file of current) {
+      if (seen.has(file)) continue;
+      seen.add(file);
+      if (!baselineSet.has(file)) {
+        reported.push(file);
+      } else if (baselineHashes && currentHashes) {
+        const before = baselineHashes[file];
+        const after = currentHashes[file];
+        if (before !== undefined && after !== undefined && before !== after) reported.push(file);
+      }
+    }
+    const currentSet = new Set(current);
+    for (const file of baseline) {
+      if (!currentSet.has(file) && !seen.has(file)) {
+        seen.add(file);
+        reported.push(file);
+      }
+    }
+    return reported;
   }
 
   private async captureChangedFiles(record: WorkflowRecord): Promise<string[]> {
     return (this.deps.changedFiles ?? changedFilesFromGit)(record.targetCwd);
   }
 
+  /** path -> sha256 hex of file bytes; unreadable/absent files hash as "MISSING". */
+  private async hashFiles(cwd: string, paths: string[]): Promise<Record<string, string>> {
+    const hashes: Record<string, string> = {};
+    for (const path of paths) {
+      try {
+        const data = await readFile(isAbsolute(path) ? path : join(cwd, path));
+        hashes[path] = createHash("sha256").update(data).digest("hex");
+      } catch {
+        hashes[path] = "MISSING";
+      }
+    }
+    return hashes;
+  }
+
+  /** Latest capture, diffed (hash-aware) against the baseline. No union across captures. */
+  private async captureReportedFiles(record: WorkflowRecord): Promise<string[]> {
+    const current = await this.captureChangedFiles(record);
+    if (record.baselineAvailable === false) return [...current];
+    const currentHashes = await this.hashFiles(record.targetCwd, current);
+    return this.reportedChangedFiles(record, current, currentHashes);
+  }
+
+  private async captureBaselineAvailable(cwd: string): Promise<boolean> {
+    if (this.deps.isGitRepo) return this.deps.isGitRepo(cwd);
+    if (this.deps.changedFiles) return true; // injected capture (tests/fakes) is trusted git-backed
+    return defaultIsGitRepo(cwd);
+  }
+
+  /**
+   * Verification binding captured after verification completes: HEAD sha
+   * (omitted outside a repo) and tree hash = sha256 of sorted
+   * `git status --porcelain` lines joined with "\n" (empty string → sha256 of
+   * "" when clean/not a repo). Never throws.
+   */
+  private async captureVerificationBinding(record: WorkflowRecord): Promise<{
+    verifiedHeadSha?: string;
+    verifiedTreeHash: string;
+    verifiedAt: string;
+  }> {
+    const cwd = record.targetCwd;
+    const head = (await execGit(cwd, ["rev-parse", "HEAD"]))?.trim();
+    const statusOut = await execGit(cwd, ["status", "--porcelain"]);
+    const lines = (statusOut ?? "").split("\n").filter((line) => line.length > 0).sort();
+    return {
+      ...(head ? { verifiedHeadSha: head } : {}),
+      verifiedTreeHash: createHash("sha256").update(lines.join("\n")).digest("hex"),
+      verifiedAt: new Date().toISOString(),
+    };
+  }
+
   async start(task: string, opts: RunOptions): Promise<WorkflowRecord> {
-    return this.exclusive(() => this.startImpl(task, opts));
+    return this.runExclusive(() => this.startImpl(task, opts));
   }
 
   private async startImpl(task: string, opts: RunOptions): Promise<WorkflowRecord> {
@@ -167,7 +305,7 @@ export class WorkflowController {
   }
 
   async resume(opts: { approvePlan?: boolean; reverify?: boolean } = {}): Promise<WorkflowRecord> {
-    return this.exclusive(() => this.resumeImpl(opts));
+    return this.runExclusive(() => this.resumeImpl(opts));
   }
 
   /**
@@ -260,7 +398,13 @@ export class WorkflowController {
   }
 
   async approvePlanAndContinue(record: WorkflowRecord): Promise<WorkflowRecord> {
-    return this.exclusive(() => this.approvePlanImpl(record));
+    return this.runExclusive(async () => {
+      // Fresh-if-available: a caller-held snapshot may be stale; when a persisted
+      // workflow with the same id exists, guards+flow run on the fresh record.
+      const persisted = loadWorkflow();
+      const target = persisted && persisted.id === record.id ? persisted : record;
+      return this.approvePlanImpl(target);
+    });
   }
 
   private async approvePlanImpl(record: WorkflowRecord): Promise<WorkflowRecord> {
@@ -282,28 +426,46 @@ export class WorkflowController {
    * Re-verify in place at awaiting_manual_review: re-run checks, recapture
    * changed files (baseline-aware), recompute browser warrant and re-run the
    * browser verifier when warranted. No state transition — the workflow stays
-   * at the review gate. From awaiting_manual_review there is no legal ->failed
-   * edge, so fail() records the error/history and rethrows while staying put.
+   * at the review gate. Compute-then-commit: a throwing verify/capture leaves
+   * the prior generation intact (fail() records the error/history and rethrows
+   * while staying put); a throwing browser verifier commits as browser=failed.
    */
   private async reverify(record: WorkflowRecord): Promise<WorkflowRecord> {
     try {
+      // Compute-then-commit: everything is built into locals first; the record
+      // (and disk) are updated in a single save only after all steps succeed.
+      // A throwing browser verifier becomes a failed browser result, not a
+      // half-updated record. A throwing verify/capture leaves the old record
+      // generation intact (fail() only records the error).
       const verify = this.deps.verify ?? runVerification;
-      record.checks = await verify(record.targetCwd, { allowE2e: record.config.allowE2e });
-      this.save(record, `reverification checks: ${record.checks.map((c) => `${c.name}=${c.status}`).join(", ")}`);
-
-      const currentFiles = await this.captureChangedFiles(record);
-      record.changedFiles = this.diffVsBaseline(record, currentFiles);
-      this.save(record, `reverification changed files: ${record.changedFiles.join(", ") || "(none detected)"}`);
-
-      record.config.browserVerificationWarranted =
-        record.config.browserVerificationEnabled && browserWarranted(record.changedFiles, record.task);
-      if (record.config.browserVerificationWarranted) {
-        record.browser = await this.deps.browserVerifier.verify(record.targetCwd, record.changedFiles, record.task);
-        this.save(record, `reverification browser: ${record.browser.status} — ${record.browser.reason}`);
+      const newChecks = await verify(record.targetCwd, { allowE2e: record.config.allowE2e });
+      const newChangedFiles = await this.captureReportedFiles(record);
+      const newWarranted = record.config.browserVerificationEnabled && browserWarranted(newChangedFiles, record.task);
+      let newBrowser: WorkflowRecord["browser"];
+      if (newWarranted) {
+        try {
+          newBrowser = await this.deps.browserVerifier.verify(record.targetCwd, newChangedFiles, record.task);
+        } catch (err) {
+          newBrowser = { status: "failed", reason: `browser verification threw: ${err instanceof Error ? err.message : String(err)}` };
+        }
       } else {
-        record.browser = { status: "skipped", reason: record.config.browserVerificationEnabled ? "Not warranted: no UI/frontend change detected." : "Disabled by configuration." };
-        this.save(record, "reverification browser skipped");
+        newBrowser = { status: "skipped", reason: record.config.browserVerificationEnabled ? "Not warranted: no UI/frontend change detected." : "Disabled by configuration." };
       }
+      const binding = await this.captureVerificationBinding(record);
+
+      record.checks = newChecks;
+      record.changedFiles = newChangedFiles;
+      record.config.browserVerificationWarranted = newWarranted;
+      record.browser = newBrowser;
+      record.verifiedHeadSha = binding.verifiedHeadSha;
+      record.verifiedTreeHash = binding.verifiedTreeHash;
+      record.verifiedAt = binding.verifiedAt;
+      record.error = undefined;
+      this.save(
+        record,
+        `reverification: checks ${newChecks.map((c) => `${c.name}=${c.status}`).join(", ")}; ` +
+          `changed files: ${newChangedFiles.join(", ") || "(none detected)"}; browser: ${newBrowser.status} — ${newBrowser.reason}`,
+      );
       return record;
     } catch (err) {
       this.fail(record, err);
@@ -313,20 +475,26 @@ export class WorkflowController {
   private async runFromInvestigating(record: WorkflowRecord, opts: { reusePlan?: boolean } = {}): Promise<WorkflowRecord> {
     const agent = record.agent as SpecialistId;
     try {
-      if (!agent) throw new Error("No specialist agent routed for this workflow; cannot investigate.");
+      if (!agent) throw new Error(`workflow record has no specialist assigned (state ${record.state})`);
       // A fresh (re)plan must never inherit approval granted to an earlier/no plan:
       // only the reuse path (approved + non-empty stored plan) keeps planApproved.
       const reusePlan = Boolean(opts.reusePlan && record.plan?.trim());
       if (!reusePlan) record.config.planApproved = false;
       this.go(record, "investigating", reusePlan ? "resuming with the existing approved plan" : undefined);
       if (record.changedFilesBaseline === undefined) {
-        // Baseline = dirty files present before this workflow implements anything;
-        // reported changedFiles later exclude these. Captured once (cleared only
-        // by resetForRestart) so mid-flight re-entry keeps the original baseline.
+        // Baseline = dirty files present before this workflow implements anything,
+        // plus per-path content hashes. Captured once (cleared only by
+        // resetForRestart) so mid-flight re-entry keeps the original baseline.
+        // When the target is not a git repo, baselineAvailable=false is persisted
+        // and later captures are reported as-is (stays false for this attempt
+        // even if `git init` happens later).
+        const available = await this.captureBaselineAvailable(record.targetCwd);
+        record.baselineAvailable = available;
         const baseline = await this.captureChangedFiles(record);
         record.changedFilesBaseline = [...baseline];
+        record.changedFilesBaselineHashes = available ? await this.hashFiles(record.targetCwd, baseline) : undefined;
         record.changedFiles = [];
-        this.save(record, `baseline changed files captured (${baseline.length})`);
+        this.save(record, `baseline changed files captured (${baseline.length}, available=${available})`);
       }
       if (reusePlan) {
         // Skip investigate + plan runner calls; still pass through planning legally before implementing.
@@ -363,8 +531,11 @@ export class WorkflowController {
   }
 
   private async implementAndFinish(record: WorkflowRecord): Promise<WorkflowRecord> {
-    const agent = record.agent as SpecialistId;
     try {
+      if (!record.agent) {
+        throw new Error(`workflow record has no specialist assigned (state ${record.state})`);
+      }
+      const agent: SpecialistId = record.agent;
       if (record.config.mode !== "implement") {
         throw new Error("Cannot implement: mode=plan workflows never implement; they stop at awaiting_manual_review for review.");
       }
@@ -374,7 +545,7 @@ export class WorkflowController {
       });
       record.report = impl.text;
 
-      record.changedFiles = this.diffVsBaseline(record, await this.captureChangedFiles(record));
+      record.changedFiles = await this.captureReportedFiles(record);
       this.save(record, `implement done; changed files: ${record.changedFiles.join(", ") || "(none detected)"}`);
 
       this.go(record, "testing");
@@ -385,10 +556,9 @@ export class WorkflowController {
       this.go(record, "verifying");
       this.save(record, hasFailures(record.checks) ? "verification failures present — surfaced at manual review, not hidden" : "verification complete");
 
-      // Recapture changed files after verification (tests may generate files) and union with the pre-test capture.
-      // Both captures are diffed against the routing-time baseline first.
-      const postVerificationFiles = this.diffVsBaseline(record, await this.captureChangedFiles(record));
-      record.changedFiles = [...new Set([...record.changedFiles, ...postVerificationFiles])];
+      // Final capture only (no union across captures): files changed by the run
+      // but restored during verification drop out of the final report.
+      record.changedFiles = await this.captureReportedFiles(record);
       this.save(record, `changed files after verification: ${record.changedFiles.join(", ") || "(none detected)"}`);
 
       record.config.browserVerificationWarranted =
@@ -400,6 +570,13 @@ export class WorkflowController {
       } else {
         record.browser = { status: "skipped", reason: record.config.browserVerificationEnabled ? "Not warranted: no UI/frontend change detected." : "Disabled by configuration." };
       }
+
+      // Verification binding, captured last so it reflects the post-verification
+      // tree; persisted atomically with the checks already recorded above.
+      const binding = await this.captureVerificationBinding(record);
+      record.verifiedHeadSha = binding.verifiedHeadSha;
+      record.verifiedTreeHash = binding.verifiedTreeHash;
+      record.verifiedAt = binding.verifiedAt;
 
       this.go(record, "awaiting_manual_review", "STOP: manual review required. PR only via explicit `haqi pr --yes`.");
       return record;

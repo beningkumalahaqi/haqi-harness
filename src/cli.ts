@@ -16,7 +16,7 @@ import type { SpecialistRunner } from "./runtime/runner-types.js";
 import { loadAgentSkills } from "./skills.js";
 import { discoverChecks } from "./verification.js";
 import { WorkflowController } from "./workflow-controller.js";
-import { loadWorkflow, saveWorkflow, transition, type WorkflowRecord } from "./workflow-state.js";
+import { loadWorkflow, saveWorkflow, transition, withWorkflowLock, type WorkflowRecord } from "./workflow-state.js";
 
 interface Flags {
   positional: string[];
@@ -149,6 +149,12 @@ function parseFlags(args: string[]): Flags {
   return f;
 }
 
+function makeLogger(): HarnessLogger {
+  return new HarnessLogger((e) => {
+    if (process.env.HAQI_QUIET !== "1") console.error(`  [${e.state ?? e.event}]`);
+  });
+}
+
 function makeController(flags: Flags): WorkflowController {
   const useMock = flags.mock || process.env.HAQI_MOCK === "1" || process.env.HAQI_RUNTIME === "mock";
   const runner: SpecialistRunner = useMock
@@ -157,9 +163,7 @@ function makeController(flags: Flags): WorkflowController {
   return new WorkflowController({
     runner,
     browserVerifier: flags.browser === false ? noBrowserVerifier : agentBrowserVerifier,
-    logger: new HarnessLogger((e) => {
-      if (process.env.HAQI_QUIET !== "1") console.error(`  [${e.state ?? e.event}]`);
-    }),
+    logger: makeLogger(),
   });
 }
 
@@ -186,14 +190,49 @@ function hasFailedVerification(record: WorkflowRecord): boolean {
 
 const TERMINAL_STATES: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
 
-/** `--force` pre-step: archive a non-terminal persisted workflow so a fresh run can start. Returns the archive path. */
+/** First non-existing variant of `path`: itself, else `-2`, `-3`, … inserted before a trailing `.json`. */
+function uniqueArchivePath(path: string): string {
+  if (!existsSync(path)) return path;
+  const stem = path.endsWith(".json") ? path.slice(0, -".json".length) : path;
+  const suffix = path.endsWith(".json") ? ".json" : "";
+  for (let n = 2; ; n++) {
+    const candidate = `${stem}-${n}${suffix}`;
+    if (!existsSync(candidate)) return candidate;
+  }
+}
+
+/**
+ * `--force` pre-step: archive a non-terminal persisted workflow so a fresh run can start.
+ * A corrupt state file (loadWorkflow throws) is moved aside too — recovering from
+ * corruption is precisely what --force is for. Returns the archive path.
+ */
 function archiveExistingWorkflow(): string | null {
-  const existing = loadWorkflow();
+  let existing: WorkflowRecord | null;
+  try {
+    existing = loadWorkflow();
+  } catch (err) {
+    if (!existsSync(PATHS.workflowState)) throw err;
+    const ts = new Date().toISOString().replace(/[:.]/g, "-").replace("T", "_").slice(0, 19);
+    const archivePath = uniqueArchivePath(join(PATHS.stateDir, `workflow-${ts}.corrupt.json`));
+    renameSync(PATHS.workflowState, archivePath);
+    console.log(`--force: archived corrupt workflow state (${err instanceof Error ? err.message : String(err)}) to ${archivePath}`);
+    return archivePath;
+  }
   if (!existing || TERMINAL_STATES.has(existing.state)) return null;
-  const archivePath = join(PATHS.stateDir, `workflow-${existing.id}.archived.json`);
+  const archivePath = uniqueArchivePath(join(PATHS.stateDir, `workflow-${existing.id}.archived.json`));
   renameSync(PATHS.workflowState, archivePath);
   console.log(`--force: archived existing workflow ${existing.id} (${existing.state}) to ${archivePath}`);
   return archivePath;
+}
+
+/**
+ * Archive under the cross-process run lock so the load+rename is serialized against
+ * other haqi processes' starts. The lock is released before controller.start():
+ * the controller re-acquires the same (non-reentrant) run lock internally, so
+ * holding it across start() would deadlock-timeout.
+ */
+async function archiveExistingWorkflowLocked(): Promise<string | null> {
+  return withWorkflowLock(async () => archiveExistingWorkflow());
 }
 
 /** Nearest ancestor (within the git root) containing package.json, else null. */
@@ -234,7 +273,7 @@ function assertResumeFlagsSupported(flags: Flags): void {
 async function cmdRun(task: string, flags: Flags): Promise<WorkflowRecord> {
   if (!task.trim()) throw new UsageError('Usage: haqi run "<task>" [--agent karpathy|matt|pstack] [--cwd <dir>] [--mock] [--force] (for a task starting with -, use -- <task>)');
   const opts = runOptions(flags);
-  if (flags.force) archiveExistingWorkflow();
+  if (flags.force) await archiveExistingWorkflowLocked();
   warnIfSubdirWithoutPackageJson(opts.targetCwd);
   const controller = makeController(flags);
   const record = await controller.start(task, opts);
@@ -244,14 +283,16 @@ async function cmdRun(task: string, flags: Flags): Promise<WorkflowRecord> {
   return record;
 }
 
-async function cmdPlan(task: string, flags: Flags): Promise<void> {
+async function cmdPlan(task: string, flags: Flags): Promise<WorkflowRecord> {
   if (!task.trim()) throw new UsageError('Usage: haqi plan "<task>" (for a task starting with -, use -- <task>)');
   const opts = runOptions(flags, "plan");
+  if (flags.force) await archiveExistingWorkflowLocked();
   warnIfSubdirWithoutPackageJson(opts.targetCwd);
   const controller = makeController(flags);
   const record = await controller.planOnly(task, opts);
   console.log(`\nRouted to ${record.agent} — ${record.routeReason}\n`);
   printRecord(record);
+  return record;
 }
 
 async function cmdResume(flags: Flags): Promise<WorkflowRecord> {
@@ -286,6 +327,9 @@ async function cmdPr(flags: Flags): Promise<void> {
   assertNoPositionals("pr", flags, "Usage: haqi pr [--yes|--dry-run]");
   const record = loadWorkflow();
   if (!record) throw new Error("No workflow. Run a task first.");
+  const logger = makeLogger();
+  const logState = (note: string): void =>
+    logger.log("state", { workflowId: record.id, agent: record.agent ?? undefined, state: record.state, note });
   // Authorization is ephemeral: never let a stale persisted flag survive into a preview.
   if (record.config.prAuthorized) {
     record.config.prAuthorized = false;
@@ -326,6 +370,7 @@ async function cmdPr(flags: Flags): Promise<void> {
     transition(record, "creating_pr", "explicitly authorized via `haqi pr --yes`");
   }
   saveWorkflow(record);
+  logState("explicitly authorized via `haqi pr --yes`");
   record.config.prAuthorized = true;
   try {
     const { url } = await createPr(record);
@@ -338,6 +383,8 @@ async function cmdPr(flags: Flags): Promise<void> {
   } finally {
     record.config.prAuthorized = false;
     saveWorkflow(record);
+    const finalState: string = record.state; // transition() mutated it; TS narrowing still sees the pre-PR state
+    logState(finalState === "completed" ? `PR created: ${record.prUrl}` : "PR creation failed; back to manual review");
   }
 }
 
@@ -404,6 +451,17 @@ function cmdPi(flags: Flags, extra: string[], agent: AgentId = "main"): void {
 }
 
 function cmdAuth(extra: string[]): void {
+  // pi applies a bare `--agent-dir` token (anywhere before `--`) over
+  // PI_CODING_AGENT_DIR before dispatching `auth`, which would silently
+  // redirect credentials away from haqi's local agent dir. Reject it (exit 2).
+  for (const a of extra) {
+    if (a === "--") break;
+    if (a === "--agent-dir") {
+      throw new UsageError(
+        "--agent-dir is not allowed through `haqi auth`: it would override haqi's isolated local agent dir (.pi-agent). Remove --agent-dir and retry.",
+      );
+    }
+  }
   const env = { ...process.env, PI_CODING_AGENT_DIR: PATHS.agentDir };
   spawnPi(["auth", ...extra], env, undefined, "pi auth");
 }
@@ -463,9 +521,22 @@ function mergeFlags(base: Flags, parsed: Flags): Flags {
   };
 }
 
-/** Flags for an interactive `resume ...` line: parse its tokens, layered over `start` flags, minus start agent/cwd. */
+/**
+ * Flags for an interactive `resume ...` line: parse its tokens, layered over
+ * `start` flags, minus the start-level agent/cwd/model/browser/allowE2e —
+ * resume uses the workflow's stored settings (inner-line flags are rejected
+ * by assertResumeFlagsSupported, so start-level ones must not leak through).
+ */
 function resumeFlags(base: Flags, args: string[]): Flags {
-  return { ...mergeFlags(base, parseFlags(args)), positional: [], agent: undefined, cwd: undefined };
+  return {
+    ...mergeFlags(base, parseFlags(args)),
+    positional: [],
+    agent: undefined,
+    cwd: undefined,
+    model: undefined,
+    browser: undefined,
+    allowE2e: false,
+  };
 }
 
 async function cmdStart(flags: Flags): Promise<void> {
@@ -477,6 +548,15 @@ async function cmdStart(flags: Flags): Promise<void> {
   console.log("Haqi Harness — interactive. Commands: run <task> | plan <task> | status | review | resume --approve-plan | agents | skills | exit");
   const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: "haqi> " });
   rl.prompt();
+  // Sticky failure: any inner failed verification or thrown inner error makes
+  // the final `exit` code nonzero (like the one-shot CLI), not always 0.
+  let anyFailed = false;
+  const noteFailedVerification = (record: WorkflowRecord): void => {
+    if (hasFailedVerification(record)) {
+      anyFailed = true;
+      console.log("\nNote: this command finished with failed verification (haqi start will exit 1).");
+    }
+  };
   for await (const line of rl) {
     const trimmed = line.trim();
     if (!trimmed) { rl.prompt(); continue; }
@@ -488,19 +568,21 @@ async function cmdStart(flags: Flags): Promise<void> {
         // Parse inner flags (`run --agent karpathy fix bug` works), layered over the start flags.
         const inner = mergeFlags(flags, parseFlags(rest));
         const task = inner.positional.join(" ").replace(/^"|"$/g, "");
-        if (cmd === "run") await cmdRun(task, inner);
-        else await cmdPlan(task, inner);
+        if (cmd === "run") noteFailedVerification(await cmdRun(task, inner));
+        else noteFailedVerification(await cmdPlan(task, inner));
       }
       else if (cmd === "status" || cmd === "review") printRecord(loadWorkflow());
-      else if (cmd === "resume") await cmdResume(resumeFlags(flags, rest));
+      else if (cmd === "resume") noteFailedVerification(await cmdResume(resumeFlags(flags, rest)));
       else if (cmd === "agents") console.log(agentsSummary());
       else if (cmd === "skills") console.log(skillsSummary());
       else console.log(`Unknown command "${cmd}". Try: run/plan/status/review/resume/agents/skills/exit`);
     } catch (err) {
+      anyFailed = true;
       console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
     }
     rl.prompt();
   }
+  if (anyFailed) process.exitCode = 1;
 }
 
 function packageVersion(): string {
@@ -519,6 +601,13 @@ function packageVersion(): string {
 const PI_CONFLICTING_FLAGS: readonly string[] = [
   "--session-dir", "--no-extensions", "--no-skills", "--skill", "--no-context-files",
   "--extension", "--session", "--continue", "--resume",
+  // --agent-dir overrides PI_CODING_AGENT_DIR inside pi (bare space form);
+  // --approve trusts project-local resources; --fork/--session-id/--export
+  // bypass the isolated session dir; --theme/--prompt-template load explicit
+  // paths despite --no-themes/--no-prompt-templates; --system-prompt replaces
+  // the base prompt haqi's append file layers onto.
+  "--agent-dir", "--approve", "-a", "--fork", "--session-id", "--export",
+  "--theme", "--use-theme", "--prompt-template", "--system-prompt",
   "-e", "-c", "-r", "-ne", "-ns", "-nc",
 ];
 
@@ -549,7 +638,7 @@ Commands:
   haqi --version                      Print version
 
 Flags: --agent <id>  --cwd <dir>  --model provider/id  --mock  --approve-plan/--no-approve-plan
-       --browser/--no-browser  --allow-e2e (never needed for normal runs)  --reverify (resume)  --force (run: archive active workflow)
+       --browser/--no-browser  --allow-e2e (never needed for normal runs)  --reverify (resume)  --force (run|plan: archive active workflow)
        Boolean flags accept =true/=false (e.g. --mock=false); --approve-plan/--no-approve-plan last one wins.
        A task starting with - : haqi run -- <task>. Global flags go after the command (haqi run --mock "<task>").
 
@@ -630,11 +719,16 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Per-command help: `<cmd> --help` / `<cmd> -h` (before any `--` separator) prints help, exit 0.
+  // Per-command help/version: `<cmd> --help` / `<cmd> --version` (before any
+  // `--` separator) prints help/version, exit 0. pi/auth dispatched above are exempt.
   for (const token of rest) {
     if (token === "--") break;
     if (token === "--help" || token === "-h") {
       printHelp();
+      return;
+    }
+    if (token === "--version" || token === "-v") {
+      console.log(packageVersion());
       return;
     }
   }

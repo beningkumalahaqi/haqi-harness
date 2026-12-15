@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync } from "node:fs";
-import { basename, join } from "node:path";
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, writeSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { PATHS } from "./paths.js";
 
 export interface LogEvent {
@@ -14,11 +14,26 @@ export interface LogEvent {
 /**
  * Secrets are redacted from a deep copy of the event BEFORE serialization, so
  * redaction can never corrupt the JSON line being written:
- * 1. Keys matching SENSITIVE_KEY_RE have their whole value replaced.
- * 2. String values have known secret shapes (SECRET_PATTERNS) replaced.
+ * 1. Keys whose normalized form (format chars removed, lowercased, separators
+ *    stripped) contains a sensitive token have their whole value replaced.
+ * 2. Keys that themselves look like secrets are replaced with "[redacted-key]".
+ * 3. String values have known secret shapes (SECRET_PATTERNS) and generic
+ *    `password=…` / URL-query assignments replaced.
+ * 4. Buffer/typed-array/ArrayBuffer values are decoded and redacted as text,
+ *    BigInt values become strings, and Error objects emit redacted
+ *    {name, message, stack, cause} instead of {}.
+ * 5. Budgets bound the walk (maxDepth, maxNodes charged per visit incl.
+ *    shared-reference revisits, maxStringChars per string, 64KB binary cap);
+ *    exhaustion substitutes "[truncated]" and never throws, so a shared DAG
+ *    or hostile nesting cannot materialize an unbounded tree.
+ * Limitation: redaction is per-value — a secret split across multiple fields
+ * is never reassembled, so fragments may remain partially visible. Callers
+ * must not split secrets across fields.
  * The optional sink still receives the original (unredacted) event.
  */
-const SENSITIVE_KEY_RE = /password|secret|token|authorization|api[-_]?key/i;
+const SENSITIVE_KEY_RE = /(password|passwd|passphrase|pwd|secret|token|credential|privatekey|apikey|authorization|cookie|session)/;
+const GENERIC_ASSIGN_RE = /(password|passwd|secret|token|api[-_ ]?key)["']?\s*[:=]\s*["']?[^\s&"',}\]]+/gi;
+const URL_QUERY_RE = /([?&](?:password|passwd|secret|token|api[-_]?key)=)[^&\s]+/gi;
 const SECRET_PATTERNS: RegExp[] = [
   /-----BEGIN[^-]*PRIVATE KEY-----[\s\S]*?-----END[^-]*PRIVATE KEY-----/g,
   /sk-(?:ant|proj)-[A-Za-z0-9_-]+/g,
@@ -31,11 +46,25 @@ const SECRET_PATTERNS: RegExp[] = [
   /AKIA[0-9A-Z]{16}/g,
   /Bearer\s+[^"\s,}]+/gi,
   /Basic\s+[A-Za-z0-9+/=]+/gi,
-  /api[-_]?key["']?\s*[:=]\s*[^"\s,}]+/gi,
 ];
 
+function normalizeKey(key: string): string {
+  return key
+    .replace(/[\u200B-\u200F\u202A-\u202E\uFEFF]/g, "")
+    .toLowerCase()
+    .replace(/[-_\s]/g, "");
+}
+
+function isSensitiveKey(key: string): boolean {
+  const normalized = normalizeKey(key);
+  // Bare "auth" only as an exact key (or "authkey…"): a substring check would
+  // false-positive on "author". "authtoken" is already covered by "token".
+  return SENSITIVE_KEY_RE.test(normalized) || normalized === "auth" || normalized.startsWith("authkey");
+}
+
 function redactString(value: string): string {
-  let out = value;
+  let out = value.replace(GENERIC_ASSIGN_RE, "$1=[redacted]");
+  out = out.replace(URL_QUERY_RE, "$1[redacted]");
   for (const re of SECRET_PATTERNS) {
     re.lastIndex = 0;
     out = out.replace(re, "[redacted]");
@@ -43,17 +72,87 @@ function redactString(value: string): string {
   return out;
 }
 
-function redactValue(value: unknown, seen: Set<object>): unknown {
-  if (typeof value === "string") return redactString(value);
+const MAX_DEPTH = 12;
+const MAX_NODES = 2000;
+const MAX_STRING_CHARS = 10000;
+const MAX_BINARY_BYTES = 64 * 1024;
+
+interface RedactBudget {
+  remaining: number;
+}
+
+function truncateString(out: string): string {
+  if (out.length <= MAX_STRING_CHARS) return out;
+  let end = MAX_STRING_CHARS;
+  const boundary = out.charCodeAt(end - 1);
+  if (boundary >= 0xd800 && boundary <= 0xdbff) end--; // never split a surrogate pair
+  return out.slice(0, end) + "...[truncated]";
+}
+
+function redactStringBounded(value: string): string {
+  return truncateString(redactString(value));
+}
+
+function redactKeyName(key: string): string {
+  if (redactString(key) !== key) return "[redacted-key]";
+  return truncateString(key);
+}
+
+function errorCode(err: unknown): string {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? code : "unknown";
+}
+
+function flagValue(name: string): number | undefined {
+  const v = (constants as unknown as Record<string, unknown>)[name];
+  return typeof v === "number" ? v : undefined;
+}
+
+function redactBinary(bytes: Uint8Array): unknown {
+  if (bytes.byteLength > MAX_BINARY_BYTES) return `[binary: ${bytes.byteLength} bytes]`;
+  const decoded = new TextDecoder("utf-8").decode(bytes);
+  const replacements = decoded.split("\uFFFD").length - 1;
+  // Mostly undecodable bytes -> placeholder; otherwise treat as text so
+  // embedded secret shapes are redacted rather than re-encoded as numbers.
+  if (replacements > Math.max(2, Math.floor(decoded.length * 0.05))) {
+    return `[binary: ${bytes.byteLength} bytes]`;
+  }
+  return redactStringBounded(decoded);
+}
+
+function redactValue(value: unknown, seen: Set<object>, depth: number, budget: RedactBudget): unknown {
+  // Every visit is charged, including shared-reference revisits (seen is
+  // path-scoped, so a DAG re-walks shared subtrees and drains the budget).
+  // Exhaustion returns a placeholder without recursing, bounding total work.
+  if (budget.remaining <= 0 || depth > MAX_DEPTH) return "[truncated]";
+  budget.remaining--;
+  if (typeof value === "string") return redactStringBounded(value);
+  if (typeof value === "bigint") return truncateString(value.toString());
   if (value === null || typeof value !== "object") return value;
   if (value instanceof Date) return value;
+  if (value instanceof String) return redactStringBounded(String(value));
+  if (ArrayBuffer.isView(value)) {
+    return redactBinary(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+  }
+  if (value instanceof ArrayBuffer) return redactBinary(new Uint8Array(value));
   if (seen.has(value)) return "[circular]";
   seen.add(value);
   try {
-    if (Array.isArray(value)) return value.map((item) => redactValue(item, seen));
+    if (Array.isArray(value)) return value.map((item) => redactValue(item, seen, depth + 1, budget));
+    if (value instanceof Error) {
+      const out: Record<string, unknown> = {
+        name: redactStringBounded(String(value.name ?? "Error")),
+        message: redactStringBounded(String(value.message ?? "")),
+      };
+      if (value.stack !== undefined) out["stack"] = redactStringBounded(String(value.stack));
+      if ("cause" in value) out["cause"] = redactValue((value as { cause?: unknown }).cause, seen, depth + 1, budget);
+      return out;
+    }
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
-      out[k] = SENSITIVE_KEY_RE.test(k) ? "[redacted]" : redactValue(v, seen);
+      const outKey = redactKeyName(k);
+      const outValue = isSensitiveKey(k) ? "[redacted]" : redactValue(v, seen, depth + 1, budget);
+      Object.defineProperty(out, outKey, { value: outValue, enumerable: true, configurable: true, writable: true });
     }
     return out;
   } finally {
@@ -73,34 +172,101 @@ export class HarnessLogger {
     this.dir = opts?.dir ?? PATHS.logsDir;
   }
 
-  log(event: string, fields: Record<string, unknown> = {}): void {
-    // ts/event are owned by the logger; caller-supplied copies cannot spoof them.
-    const safeFields: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(fields)) {
-      if (k !== "ts" && k !== "event") safeFields[k] = v;
-    }
-    const e: LogEvent = { ts: new Date().toISOString(), event, ...safeFields };
+  private logFileFor(rawId: string): string {
+    // Truncate + hash: avoids ENAMETOOLONG for huge ids and filename
+    // collisions between ids that sanitize alike (e.g. "a/b" vs "b").
+    const base = basename(rawId).replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 100) || "harness";
+    const hash = createHash("sha256").update(rawId).digest("hex").slice(0, 8);
+    return join(this.dir, `${base}-${hash}.jsonl`);
+  }
+
+  private writeLine(file: string, line: string): void {
+    let fd: number | undefined;
     try {
-      mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-      const rawId = String(safeFields.workflowId ?? "harness");
-      // Truncate + hash: avoids ENAMETOOLONG for huge ids and filename
-      // collisions between ids that sanitize alike (e.g. "a/b" vs "b").
-      const base = basename(rawId).replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 100) || "harness";
-      const hash = createHash("sha256").update(rawId).digest("hex").slice(0, 8);
-      const file = join(this.dir, `${base}-${hash}.jsonl`);
-      let line: string;
+      // Pre-planted symlink/FIFO/socket/device at the predictable filename:
+      // skip silently. (lstat reports the link/FIFO itself, not the target.)
       try {
-        line = JSON.stringify(redactValue(e, new Set()));
-      } catch {
-        // e.g. BigInt values: still leave a parseable audit line behind.
-        line = JSON.stringify({ ts: new Date().toISOString(), event: "log_error" });
+        if (!lstatSync(file).isFile()) return;
+      } catch (err) {
+        if (errorCode(err) !== "ENOENT") return;
       }
-      appendFileSync(file, line + "\n", { mode: 0o600 });
+      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+      // O_NOFOLLOW (where available) refuses a symlink swapped in after the
+      // lstat; O_NONBLOCK keeps a swapped-in FIFO from hanging the open
+      // (writes to regular files ignore O_NONBLOCK; Node has no fcntl to
+      // clear it, and the fstat regular-file check below is the real gate).
+      let flags = constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND;
+      const noFollow = flagValue("O_NOFOLLOW");
+      if (noFollow !== undefined) flags |= noFollow;
+      const nonBlock = flagValue("O_NONBLOCK");
+      if (nonBlock !== undefined) flags |= nonBlock;
+      fd = openSync(file, flags, 0o600);
+      if (fstatSync(fd).isFile()) {
+        try {
+          fchmodSync(fd, 0o600);
+        } catch {
+          /* keep the line; a filesystem that rejects chmod keeps its mode */
+        }
+        const buf = Buffer.from(line + "\n", "utf8");
+        let offset = 0;
+        while (offset < buf.length) {
+          const written = writeSync(fd, buf, offset, buf.length - offset);
+          if (written <= 0) break;
+          offset += written;
+        }
+      }
+      // Non-regular file: abort the write silently.
     } catch {
       /* logging must never crash a workflow */
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          /* ignore close failures */
+        }
+      }
+    }
+  }
+
+  log(event: string, fields: Record<string, unknown> = {}): void {
+    let e: LogEvent | undefined;
+    try {
+      // ts/event are owned by the logger; caller-supplied copies cannot spoof them.
+      const safeFields: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(fields)) {
+        if (k !== "ts" && k !== "event") safeFields[k] = v;
+      }
+      const built: LogEvent = { ts: new Date().toISOString(), event, ...safeFields };
+      e = built;
+      const rawId = String(safeFields.workflowId ?? "harness");
+      let line: string;
+      try {
+        line = JSON.stringify(redactValue(built, new Set(), 0, { remaining: MAX_NODES }));
+      } catch {
+        // Still leave a parseable audit line behind.
+        line = JSON.stringify({ ts: new Date().toISOString(), event: "log_error" });
+      }
+      this.writeLine(this.logFileFor(rawId), line);
+    } catch {
+      // Residual failure (e.g. RangeError from a hostile getter during the
+      // field sweep): still try to leave a fallback audit line behind.
+      try {
+        let rawId = "harness";
+        try {
+          const raw = (fields as Record<string, unknown> | null)?.["workflowId"];
+          if (raw !== undefined && raw !== null) rawId = String(raw);
+        } catch {
+          /* keep the default filename */
+        }
+        const fallback = JSON.stringify({ ts: new Date().toISOString(), event: "log_error" });
+        this.writeLine(this.logFileFor(rawId), fallback);
+      } catch {
+        /* logging must never crash a workflow */
+      }
     }
     try {
-      this.sink?.(e);
+      if (e !== undefined) this.sink?.(e);
     } catch {
       /* a broken sink must never crash a workflow either */
     }

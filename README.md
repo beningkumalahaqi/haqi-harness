@@ -98,7 +98,11 @@ small/low-risk work, not a bug. `run --no-approve-plan` opts out of the gate; `r
 plan that does not exist yet — approval is granted only via `resume --approve-plan` once a plan
 has been produced and paused. TDD expected for Matt/Pstack behavior changes; browser verification only
 when UI change is warranted and a browser tool exists; PR only via `haqi pr --yes`. State persists
-in `state/workflow.json` for `resume`.
+in `state/workflow.json` for `resume`. State writes are serialized across processes by an exclusive
+lockfile (`state/workflow.lock`: 5s acquisition timeout, locks older than 30s are broken as stale)
+around the atomic rename, and `rev` increments on every save. Reported `changedFiles` exclude the
+routing-time **baseline** — files already dirty before the workflow implemented anything
+(`changedFilesBaseline`) — so pre-existing dirt is never attributed to the specialist.
 Verification runs whitelisted target scripts (`test/typecheck/lint/build/check` from target
 `package.json`). Playwright/E2E-type scripts (name or body matching
 puppeteer/selenium/webdriverio/wdio/detox/maestro/protractor/testcafe/cypress/playwright/end-to-end/e2e)
@@ -113,27 +117,37 @@ available; an invalid URL or a failing browser open/snapshot is recorded `failed
 
 ## CLI
 
-`start` (interactive) · `run "<task>"` · `plan "<task>"` · `resume [--approve-plan]` · `status` ·
+`start` (interactive) · `run "<task>"` · `plan "<task>"` · `resume [--approve-plan] [--reverify]` · `status` ·
 `review` · `pr [--yes|-y|--dry-run]` · `agents` · `skills` ·
 `pi --agent=main|pstack|matt|karpathy` (isolated pi subprocess) · `auth [args…]` · `doctor` ·
 `help`/`--help`/`-h` · `--version`/`-v`. Flags: `--agent <id>` · `--cwd <dir>` · `--model provider/id` · `--mock` ·
 `--approve-plan` (on `run`: forces the approval gate on, without pre-approving; on `resume`: approves the paused plan) / `--no-approve-plan` ·
 `--browser`/`--no-browser` · `--allow-e2e` (explicit opt-in; never needed for normal runs) ·
+`--force` (for `run`: archives any non-terminal active workflow to `state/workflow-<id>.archived.json` so a fresh run can start) ·
+`--reverify` (for `resume`: re-runs verification — and the browser check, when warranted — in place at the manual-review gate) ·
 `--yes`/`-y` and `--dry-run` (for `pr`). Env: `HAQI_MODEL`, `HAQI_THINKING`, `HAQI_MOCK=1`,
 `HAQI_RUNTIME=mock`, `HAQI_QUIET=1`, `HAQI_HOME` (relocates state/logs/`.pi-agent` only),
-`HAQI_PROMPT_TIMEOUT_MS`, `HAQI_PR_BASE` (PR target branch, default `main`), `HAQI_API_KEY`
+`HAQI_PROMPT_TIMEOUT_MS` (per-prompt timeout; default `600000`ms, `0` disables it, invalid values fall back to the default), `HAQI_PR_BASE` (PR target branch, default `main`), `HAQI_API_KEY`
 (only applied when a provider is explicitly requested via `--model`/`HAQI_MODEL`, never for
 `openai-codex`), `PI_OFFLINE` (set to `1` by `haqi pi` unless already set), `HAQI_BROWSER_URL`
-(and optional `HAQI_BROWSER_CMD`), plus provider API keys.
+(and optional `HAQI_BROWSER_CMD`), plus provider API keys. A repo `.env` loaded by the harness
+cannot set `HAQI_HOME` or `HAQI_BROWSER_CMD` — both must come from the real environment, never
+`.env` (other allowlisted `HAQI_*`/provider keys may load from `.env`).
+Exit codes: `0` on success — including pausing at plan approval/manual review and `pr --dry-run`
+(blockers are still printed); `1` on a runtime error, or when `run`/`resume` ends at manual review
+with failed verification (any failed check, or a failed browser verification); `2` on usage errors
+(unknown command/flag, missing flag value). The `pi`/`auth` subprocess mirrors pi's exit: `127` if
+`pi` is not on PATH, `128+n` if killed by signal `n`.
 Target project defaults to the cwd you invoke from (`--cwd` to override).
 
 ## Development
 
 ```bash
 npm run build   # tsc → dist/
-npm test        # node:test (76 tests) — routing, transitions, plan-approval pause/resume, persistence,
-                # skill isolation (incl. no ~/.pi/agent leakage), verification E2E blocking,
-                # conditional browser, PR authorization gate; mock runner, no paid model calls
+npm test        # node:test (97 passing, 1 skipped) — routing, transitions, plan-approval pause/resume, persistence,
+                # lockfile/baseline, skill isolation (incl. no ~/.pi/agent leakage), verification E2E blocking,
+                # conditional browser, PR authorization/HEAD-pin guards, guarded-tool containment,
+                # logger redaction, .env denylist; mock runner, no paid model calls
 ```
 
 ## Known limitations
