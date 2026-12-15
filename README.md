@@ -38,7 +38,7 @@ and merges user+project settings. The harness therefore never uses default disco
 |---|---|
 | Agent dir | SDK `agentDir` / `PI_CODING_AGENT_DIR` = `<harness>/.pi-agent/` (auth, models, sessions live here) |
 | Settings | `SettingsManager.inMemory(...)` — global settings never read (SDK runs) |
-| Skills | Custom `ResourceLoader` returns **only** the routed agent's skills from `skills/<agent>/` (Main: none) |
+| Skills | Custom `ResourceLoader` returns **only** the routed agent's skills from `skills/<agent>/` (Main: only its exclusive `task-routing` skill) |
 | Extensions/prompts/themes | Always empty in SDK runs; `--no-extensions --no-skills --no-prompt-templates --no-themes` + explicit `--skill` in `haqi pi` mode |
 | Context files | Target project's `AGENTS.md`/`CLAUDE.md` loaded explicitly (bounded); global agent-dir context never loaded; `--no-context-files` in subprocess mode |
 | Credentials | Local `.pi-agent/auth.json` (via `haqi auth`) or provider env keys passed to `ModelRuntime.setRuntimeApiKey` at runtime. Secrets are never copied from `~/.pi/agent` and never committed (`.pi-agent/` gitignored) |
@@ -52,7 +52,7 @@ global config would break isolation.
 
 | Agent | Role | Skills (local copies; upstream vendored in `vendor/`, gitignored) |
 |---|---|---|
-| Main | Router/orchestrator; never implements; loads no skills | 0 — `agents/main.md` |
+| Main | Router/orchestrator; never implements; loads only its routing skill | 1 harness-owned — `task-routing` (`skills/main/task-routing/SKILL.md`), see § Routing |
 | Pstack | Large/multi-stage/autonomous work | 35 selected of 53 upstream (`poteto-mode`, `figure-it-out`, `architect`, `arena`, `swarm`, `blast-radius`, `how`, `why`, `recall`, `interrogate`, `teach`, `tdd`, `no-comments`, `typescript-best-practices`, `show-me-your-work`, verification skills, `unslop`, `technical-writing`, + 16 principles) — https://github.com/painhardcore/pstack |
 | Matt | Normal features, TDD, backend/API/DB | 11 from `skills/engineering` (`ask-matt`, `tdd`, `code-review`, `diagnosing-bugs`, `domain-modeling`, `codebase-design`, `improve-codebase-architecture`, `implement`, `research`, `grill-with-docs`, `prototype`) — https://github.com/mattpocock/skills |
 | Karpathy | Small/low-risk/minimal changes | 1 (`karpathy-guidelines`: Think Before Coding, Simplicity First, Surgical Changes, Goal-Driven Execution) — https://github.com/multica-ai/andrej-karpathy-skills (community adaptation, not by Karpathy; no LICENSE file upstream, MIT in skill frontmatter) |
@@ -65,10 +65,20 @@ Matt `setup-matt-pocock-skills` (would modify global config), `triage`/`wayfinde
 
 ## Routing policy
 
-Deterministic classifier (`src/router.ts`, mirrored in `agents/main.md`); `--agent` always wins.
-Karpathy ← trivial/cosmetic/minimal signals · Matt ← backend/API/DB/TDD/regression signals ·
-Pstack ← large/architecture/migration/autonomous signals. No signals or ties → Matt (safe middle,
-flagged ambiguous). Language alone never decides.
+Main applies its exclusive **`task-routing`** skill (`skills/main/task-routing/SKILL.md`):
+dimensions = size, affected components, architectural complexity, technical uncertainty,
+behavioral risk, testing requirements, investigation/autonomy/TDD needs, requested
+methodology. The same policy is implemented deterministically in `src/router.ts`
+(`classifyTask` → structured `RouteDecision`: selectedSpecialist, classification,
+complexity, risk, reason, userConstraints, expectedWorkflow, acceptanceCriteria,
+clarificationNeeded) — routing never relies on an unconstrained LLM prompt alone.
+Explicit instructions (`--agent` flag or "use Matt/Pstack/Karpathy…" in the task) always
+win. Karpathy ← trivial/cosmetic/minimal/low-risk · Matt ← backend/API/DB/TDD/regression
+(default for ordinary work) · Pstack ← large/multi-component/architecture/autonomous.
+No signals/ties → Matt (conservative) + `clarificationNeeded`; high-risk tasks (auth,
+payments, security, production data) are escalated away from Karpathy unless explicitly
+requested. Language alone never decides. One specialist per task; the skill complements —
+never bypasses — the workflow controller's approval/verification/manual-review gates.
 
 ## Workflow state machine
 

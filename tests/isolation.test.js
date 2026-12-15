@@ -4,8 +4,23 @@ import { homedir } from "node:os";
 import { loadAgentSkills } from "../dist/skills.js";
 import { createIsolatedResourceLoader } from "../dist/runtime/resource-loader.js";
 
-test("main loads no specialist skills", () => {
-  assert.deepEqual(loadAgentSkills("main"), []);
+test("main loads exactly its exclusive task-routing skill (no specialist skills)", () => {
+  const names = loadAgentSkills("main").map((s) => s.name);
+  assert.deepEqual(names, ["task-routing"]);
+  for (const specialistSkill of ["poteto-mode", "karpathy-guidelines", "code-review", "figure-it-out"]) {
+    assert.equal(names.includes(specialistSkill), false);
+  }
+});
+
+test("task-routing is exclusive to main (never exposed to specialists)", () => {
+  for (const agent of ["pstack", "matt", "karpathy"]) {
+    const names = loadAgentSkills(agent).map((s) => s.name);
+    assert.equal(names.includes("task-routing"), false, `${agent} must not load task-routing`);
+    const loader = createIsolatedResourceLoader({ agentId: agent, targetCwd: process.cwd(), phase: "plan" });
+    assert.equal(loader.getSkills().skills.some((s) => s.name === "task-routing"), false);
+  }
+  const mainLoader = createIsolatedResourceLoader({ agentId: "main", targetCwd: process.cwd(), phase: "investigate" });
+  assert.deepEqual(mainLoader.getSkills().skills.map((s) => s.name), ["task-routing"]);
 });
 
 test("each specialist loads only its own skills (no cross-contamination)", () => {
@@ -24,7 +39,7 @@ test("each specialist loads only its own skills (no cross-contamination)", () =>
 
 test("no skill comes from the global ~/.pi/agent directory", () => {
   const globalDir = homedir() + "/.pi/agent";
-  for (const agent of ["pstack", "matt", "karpathy"]) {
+  for (const agent of ["main", "pstack", "matt", "karpathy"]) {
     for (const s of loadAgentSkills(agent)) {
       assert.equal(s.filePath.startsWith(globalDir), false, `${agent}/${s.name} leaked from global`);
     }

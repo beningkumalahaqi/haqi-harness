@@ -10,7 +10,7 @@ export interface AgentDef {
   displayName: string;
   role: string;
   promptFile: string; // agents/<id>.md (fallback inline if missing)
-  skillsSubdir: string | null; // skills/<subdir>; null = no skills (main)
+  skillsSubdir: string | null; // skills/<subdir>; null = no skills
   sourceRepo: string;
   defaultRequirePlanApproval: boolean;
   tddExpected: boolean;
@@ -24,12 +24,12 @@ export const AGENTS: Record<AgentId, AgentDef> = {
     displayName: "Main",
     role: "Orchestrator and task router. Never implements; routes to exactly one specialist by default.",
     promptFile: "main.md",
-    skillsSubdir: null,
+    skillsSubdir: "main",
     sourceRepo: "— (harness-owned)",
     defaultRequirePlanApproval: false,
     tddExpected: false,
     defaultThinking: "medium",
-    sourceNote: "Harness-owned routing prompt. Loads no specialist skills.",
+    sourceNote: "Harness-owned. Exactly one Main-only skill: task-routing (skills/main/task-routing). Never loads specialist skills; specialists never load this.",
   },
   pstack: {
     id: "pstack",

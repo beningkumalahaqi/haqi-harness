@@ -19,8 +19,9 @@ export function agentsSummary(): string {
 export function skillsSummary(): string {
   const inv = skillInventory();
   const lines = inv.map((s) => `[${s.agent}] ${s.name} — ${s.description}`);
-  lines.push("", `Total: ${inv.length} skills across ${new Set(inv.map((s) => s.agent)).size} agents (main loads none).`);
-  lines.push("Sources: skills/pstack ← github.com/painhardcore/pstack (vendored in vendor/pstack)");
+  lines.push("", `Total: ${inv.length} skills across ${new Set(inv.map((s) => s.agent)).size} agents (main loads only its exclusive task-routing skill).`);
+  lines.push("Sources: skills/main ← harness-owned task-routing skill (Main only)");
+  lines.push("         skills/pstack ← github.com/painhardcore/pstack (vendored in vendor/pstack)");
   lines.push("         skills/matt ← github.com/mattpocock/skills skills/engineering (vendored in vendor/matt-skills)");
   lines.push("         skills/karpathy ← github.com/multica-ai/andrej-karpathy-skills (vendored in vendor/karpathy-skills)");
   return lines.join("\n");
