@@ -1,7 +1,7 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -25,12 +25,12 @@ process.env.HAQI_HOME = haqiHome;
 const { WorkflowController } = await import("../dist/workflow-controller.js");
 const { MockRunner } = await import("../dist/runtime/mock-runner.js");
 const { HarnessLogger } = await import("../dist/logger.js");
-const { createRecord, transition, loadWorkflow, saveWorkflow } = await import("../dist/workflow-state.js");
+const { createRecord, transition, loadWorkflow, saveWorkflow, withWorkflowLock } = await import("../dist/workflow-state.js");
 const { defaultRunConfig } = await import("../dist/approvals.js");
 const verificationMod = await import("../dist/verification.js");
 const { discoverChecks, runVerification, verificationStatus } = verificationMod;
 const { browserWarranted } = await import("../dist/browser.js");
-const { previewPr, createPr } = await import("../dist/pr.js");
+const { previewPr, createPr, treeSignature } = await import("../dist/pr.js");
 
 after(() => {
   for (const dir of tmpDirs) rmSync(dir, { recursive: true, force: true });
@@ -53,6 +53,17 @@ function tmpTarget(withPkg = true) {
     );
   }
   return dir;
+}
+
+/** Init a git repo (main branch, local identity) at `dir` (must not exist yet or be empty). */
+function initGitRepo(dir) {
+  execFileSync("git", ["init", "-b", "main", dir], { encoding: "utf8" });
+  execFileSync("git", ["-C", dir, "config", "user.email", "test@example.invalid"]);
+  execFileSync("git", ["-C", dir, "config", "user.name", "Test"]);
+  execFileSync("git", ["-C", dir, "config", "commit.gpgsign", "false"]);
+}
+function gitIn(cwd, args) {
+  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
 }
 
 // WorkflowController captures a routing-time baseline on the first
@@ -596,4 +607,177 @@ test("createPr pins HEAD: rejects when HEAD moves after preview; pushes by SHA o
     if (saved.HAQI_HEAD_MODE === undefined) delete process.env.HAQI_HEAD_MODE;
     else process.env.HAQI_HEAD_MODE = saved.HAQI_HEAD_MODE;
   }
+});
+
+// --- round 4: rev CAS + run lock -------------------------------------------
+
+test("saveWorkflow CAS: stale copy throws /stale workflow save/; rev monotonic across saves", () => {
+  const statePath = join(haqiHome, "state", "workflow.json");
+  rmSync(statePath, { force: true });
+  try {
+    const rec = createRecord({ task: "x", targetCwd: tmpTarget(false), config: defaultRunConfig("karpathy", { targetCwd: "" }) });
+    const staleCopy = structuredClone(rec); // loaded at rev 0, before rec saves
+    saveWorkflow(rec);
+    assert.equal(rec.rev, 1);
+    assert.throws(() => saveWorkflow(staleCopy), /stale workflow save/);
+    assert.equal(staleCopy.rev, 0, "rejected stale save must not increment the copy's rev");
+    const revs = [rec.rev];
+    saveWorkflow(rec);
+    revs.push(rec.rev);
+    saveWorkflow(rec);
+    revs.push(rec.rev);
+    assert.deepEqual(revs, [1, 2, 3], "rev must increase monotonically per sequential save");
+    assert.equal(loadWorkflow().rev, 3);
+  } finally {
+    rmSync(statePath, { force: true });
+  }
+});
+
+test("withWorkflowLock breaks a runlock whose holder pid is dead and runs fn quickly", async () => {
+  const stateDir = join(haqiHome, "state");
+  const runlockPath = join(stateDir, "workflow.runlock");
+  mkdirSync(stateDir, { recursive: true });
+  const dead = spawnSync(process.execPath, ["-e", "0"]);
+  assert.ok(Number.isInteger(dead.pid) && dead.pid > 0, "spawnSync must report the dead child's pid");
+  writeFileSync(runlockPath, `${dead.pid}\ndead-token\n${new Date().toISOString()}\n`);
+  try {
+    const t0 = Date.now();
+    const val = await withWorkflowLock(async () => "ran");
+    assert.equal(val, "ran");
+    assert.ok(Date.now() - t0 < 2000, `dead-pid lock must break quickly, took ${Date.now() - t0}ms`);
+    assert.equal(existsSync(runlockPath), false, "runlock must be released after fn");
+  } finally {
+    rmSync(runlockPath, { force: true });
+  }
+});
+
+test("withWorkflowLock times out after 5s on a live-pid runlock", async () => {
+  const stateDir = join(haqiHome, "state");
+  const runlockPath = join(stateDir, "workflow.runlock");
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(runlockPath, `${process.pid}\nlive-token\n${new Date().toISOString()}\n`);
+  try {
+    const t0 = Date.now();
+    await assert.rejects(
+      () => withWorkflowLock(async () => "never"),
+      /Timed out after 5000ms acquiring workflow run lock/,
+    );
+    assert.ok(Date.now() - t0 >= 4000, `must wait for the 5s timeout, took ${Date.now() - t0}ms`);
+  } finally {
+    rmSync(runlockPath, { force: true });
+  }
+});
+
+// --- round 4: tree signature -------------------------------------------------
+
+test("treeSignature: staged vs unstaged same content give equal signatures; clean = sha256('')", async () => {
+  const repo = join(makeTmp("haqi-tree-"), "repo");
+  initGitRepo(repo);
+  writeFileSync(join(repo, "base.txt"), "base\n");
+  gitIn(repo, ["add", "."]);
+  gitIn(repo, ["commit", "-m", "base"]);
+  const cleanSig = await treeSignature(repo);
+  assert.equal(cleanSig, createHash("sha256").update("").digest("hex"));
+
+  writeFileSync(join(repo, "base.txt"), "changed\n");
+  const unstagedSig = await treeSignature(repo);
+  assert.ok(unstagedSig && unstagedSig !== cleanSig, "content change must change the signature");
+  gitIn(repo, ["add", "base.txt"]);
+  const stagedSig = await treeSignature(repo);
+  assert.equal(stagedSig, unstagedSig, "staging the same content must not change the signature");
+});
+
+test("treeSignature/preview: untracked edits change signature + block preview; skip-worktree blocks", async () => {
+  const work = makeTmp("haqi-tree-pr-");
+  const repo = join(work, "repo");
+  const bare = join(work, "origin.git");
+  initGitRepo(repo);
+  writeFileSync(join(repo, "base.txt"), "base\n");
+  gitIn(repo, ["add", "."]);
+  gitIn(repo, ["commit", "-m", "base"]);
+  execFileSync("git", ["init", "--bare", bare], { encoding: "utf8" });
+  gitIn(repo, ["remote", "add", "origin", bare]);
+  gitIn(repo, ["push", "origin", "main"]);
+  gitIn(repo, ["checkout", "-b", "feature"]);
+  writeFileSync(join(repo, "change.txt"), "change\n");
+  gitIn(repo, ["add", "."]);
+  gitIn(repo, ["commit", "-m", "change"]);
+  const headSha = gitIn(repo, ["rev-parse", "HEAD"]);
+  const cleanSig = await treeSignature(repo);
+  assert.ok(cleanSig);
+
+  const rec = createRecord({ task: "change thing", targetCwd: repo, config: defaultRunConfig("karpathy", { targetCwd: "" }) });
+  rec.agent = "karpathy";
+  rec.state = "awaiting_manual_review";
+  rec.plan = "PLAN";
+  rec.report = "REPORT";
+  rec.checks = [{ name: "test", command: "npm run test", status: "passed", detail: "ok" }];
+  rec.verifiedHeadSha = headSha;
+  rec.verifiedTreeHash = cleanSig;
+  rec.verifiedAt = new Date().toISOString();
+  const cleanPreview = await previewPr(rec);
+  assert.equal(cleanPreview.ready, true, `fixture must start PR-ready, blockers: ${JSON.stringify(cleanPreview.blockers)}`);
+
+  // Untracked file: signature changes and preview is blocked.
+  writeFileSync(join(repo, "untracked.txt"), "hello\n");
+  const sig1 = await treeSignature(repo);
+  assert.ok(sig1 && sig1 !== cleanSig, "adding an untracked file must change the signature");
+  const dirtyPreview = await previewPr(rec);
+  assert.equal(dirtyPreview.ready, false);
+  assert.ok(
+    dirtyPreview.blockers.some((b) => /uncommitted changes|changed since verification/.test(b)),
+    `expected dirty/tree-changed blocker, got ${JSON.stringify(dirtyPreview.blockers)}`,
+  );
+
+  // Editing the untracked file changes the signature again.
+  writeFileSync(join(repo, "untracked.txt"), "hello again\n");
+  const sig2 = await treeSignature(repo);
+  assert.ok(sig2 && sig2 !== sig1 && sig2 !== cleanSig, "editing untracked content must change the signature");
+  rmSync(join(repo, "untracked.txt"), { force: true });
+  assert.equal(await treeSignature(repo), cleanSig, "removing the untracked file restores the clean signature");
+
+  // skip-worktree on a tracked file: preview blocks even though tree is "clean".
+  gitIn(repo, ["update-index", "--skip-worktree", "base.txt"]);
+  try {
+    const skipPreview = await previewPr(rec);
+    assert.equal(skipPreview.ready, false);
+    assert.ok(
+      skipPreview.blockers.some((b) => /skip-worktree/.test(b)),
+      `expected a skip-worktree blocker, got ${JSON.stringify(skipPreview.blockers)}`,
+    );
+  } finally {
+    gitIn(repo, ["update-index", "--no-skip-worktree", "base.txt"]);
+  }
+});
+
+// --- round 4: subdir baseline (real git) --------------------------------------
+
+test("subdir baseline: pre-dirty src/App.tsx modified during the run is reported", async () => {
+  const repo = join(makeTmp("haqi-subdir-"), "repo");
+  mkdirSync(join(repo, "src"), { recursive: true });
+  initGitRepo(repo);
+  const appPath = join(repo, "src", "App.tsx");
+  writeFileSync(appPath, "v1\n");
+  gitIn(repo, ["add", "."]);
+  gitIn(repo, ["commit", "-m", "base"]);
+  writeFileSync(appPath, "v2-dirty-before-run\n"); // pre-dirty: this is the routing-time baseline content
+
+  const mock = new MockRunner();
+  const runner = {
+    calls: mock.calls,
+    async run(req) {
+      if (req.phase === "implement") writeFileSync(appPath, "v3-implemented\n");
+      return mock.run(req);
+    },
+  };
+  // changedFiles: undefined -> controller falls back to real changedFilesFromGit.
+  const c = controller(runner, { changedFiles: undefined });
+  const rec = await c.start("Fix a typo", { targetCwd: join(repo, "src") });
+  assert.equal(rec.agent, "karpathy");
+  assert.equal(rec.state, "awaiting_manual_review");
+  assert.deepEqual(rec.changedFilesBaseline, ["src/App.tsx"], "baseline captured repo-relative paths for the subdir target");
+  assert.ok(
+    rec.changedFiles.some((f) => f.endsWith("App.tsx")),
+    `pre-dirty file modified during the run must be reported, got ${JSON.stringify(rec.changedFiles)}`,
+  );
 });

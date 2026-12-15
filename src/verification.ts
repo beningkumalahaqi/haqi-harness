@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
-import { existsSync as fsExists, readFileSync as fsRead } from "node:fs";
+import { existsSync as fsExists, readFileSync as fsRead, realpathSync as fsRealpath } from "node:fs";
 import type { CheckResult } from "./workflow-state.js";
 
 /** Whitelist of npm scripts the harness will auto-run. Playwright/E2E are never auto-run unless explicitly allowed. */
@@ -74,19 +74,93 @@ function directBlockedReason(name: string, scripts: Record<string, unknown>): st
 }
 
 const RUNNER_NAMES = new Set(["npm", "npx", "pnpm", "yarn", "bun", "bunx"]);
-/** Flags that consume the following token as their value (space form). NOTE: `--workspaces`/`-w` are BOOLEAN (npm) / workspace-root (pnpm) — they must not consume the subcommand token. */
-const VALUE_FLAGS = new Set([
-  "--prefix", "--script-shell", "--filter", "--cwd", "--dir", "-C",
-  "--workspace", "--registry", "--loglevel", "--cache", "--userconfig", "--store-dir", "--global-dir",
-  "--location", "--package", "-p", "--reporter", "--workspace-concurrency",
-]);
-/** Known boolean flags (never consume the next token). */
-const BOOL_FLAGS = new Set([
-  "--silent", "-s", "--workspaces", "-w", "--ignore-scripts", "-i", "--if-present",
-  "--yes", "-y", "--foreground-scripts", "--global", "-g", "--recursive", "-r",
-  "--stream", "--parallel", "--use-color", "--color", "--workspace-root",
-  "--prefer-offline", "--frozen-lockfile", "--prod", "--dev",
-]);
+/** Workspace selectors (`--filter`, singular `--workspace`): the invocation runs in another package, so a local-script trace cannot verify it — fail-closed. Plural `--workspaces`/`--workspace-root` are booleans, not selectors. */
+const WORKSPACE_SELECTORS = new Set(["--filter", "--workspace"]);
+/** Where in an invocation flags are being scanned: before the subcommand, between `run` and the script, or between an exec-family subcommand and its binary target. */
+type FlagContext = "pre" | "afterRun" | "exec";
+
+interface FlagTable {
+  valueLong: Set<string>;
+  boolLong: Set<string>;
+  /** Bool flags that also accept (and consume) a following bare `true`/`false` token, e.g. npm `--color false run x`. */
+  optBoolLong: Set<string>;
+  valueShort: Set<string>;
+  boolShort: Set<string>;
+}
+
+function flagTable(
+  valueLong: string[],
+  boolLong: string[],
+  optBoolLong: string[],
+  valueShort: string[],
+  boolShort: string[],
+): FlagTable {
+  return {
+    valueLong: new Set(valueLong),
+    boolLong: new Set(boolLong),
+    optBoolLong: new Set(optBoolLong),
+    valueShort: new Set(valueShort),
+    boolShort: new Set(boolShort),
+  };
+}
+
+// Per-runner arity differs (npm `-p` is bool `--package-lock-only`; pnpm/bun `-p`/`--package` take a value only in exec/dlx context, applied in flagTableFor). `--silent` is pure bool everywhere tested; the npm opt-bool list is the set observed to consume a following `true`/`false`.
+const FLAG_TABLES: Record<string, FlagTable> = {
+  npm: flagTable(
+    ["--prefix", "--script-shell", "--registry", "--loglevel", "--cache", "--userconfig", "--location", "--workspace"],
+    ["--silent", "--package-lock-only"],
+    ["--color", "--use-color", "--workspaces", "--ignore-scripts", "--foreground-scripts", "--if-present", "--yes", "--prod", "--dev", "--prefer-offline", "--frozen-lockfile", "--global", "--recursive", "--stream", "--parallel"],
+    ["l"],
+    ["s", "w", "i", "y", "g", "p", "f"],
+  ),
+  npx: flagTable(
+    ["--prefix", "--script-shell", "--registry", "--loglevel", "--cache", "--userconfig", "--location", "--workspace"],
+    ["--silent", "--package-lock-only"],
+    ["--color", "--use-color", "--workspaces", "--ignore-scripts", "--foreground-scripts", "--if-present", "--yes", "--prod", "--dev", "--prefer-offline", "--frozen-lockfile", "--global", "--recursive", "--stream", "--parallel"],
+    ["l"],
+    ["s", "w", "i", "y", "g", "p", "f"],
+  ),
+  pnpm: flagTable(
+    ["--filter", "--dir", "--cwd", "--store-dir", "--global-dir", "--config-dir", "--workspace-concurrency", "--reporter", "--registry"],
+    ["--silent", "--ignore-scripts", "--if-present", "--yes", "--recursive", "--stream", "--parallel", "--workspace-root", "--prefer-offline", "--frozen-lockfile", "--prod", "--dev", "--global", "--foreground-scripts"],
+    ["--color", "--use-color"],
+    ["C"],
+    ["r", "w", "g", "y", "s", "D", "P"],
+  ),
+  yarn: flagTable(
+    ["--cwd", "--registry"],
+    ["--silent", "--ignore-scripts", "--yes", "--prod", "--dev", "--prefer-offline", "--frozen-lockfile", "--global"],
+    ["--color", "--use-color"],
+    ["C"],
+    ["s", "g", "y"],
+  ),
+  bun: flagTable(
+    ["--cwd", "--dir", "--registry"],
+    ["--silent", "--ignore-scripts", "--global", "--recursive"],
+    ["--color", "--use-color"],
+    ["C"],
+    ["s", "g", "y"],
+  ),
+  bunx: flagTable(
+    ["--cwd", "--dir", "--registry"],
+    ["--silent", "--ignore-scripts", "--global", "--recursive"],
+    ["--color", "--use-color"],
+    ["C"],
+    ["s", "g", "y"],
+  ),
+};
+
+function flagTableFor(runner: string, context: FlagContext): FlagTable {
+  const base = FLAG_TABLES[runner] ?? FLAG_TABLES.npm!;
+  if (context !== "exec") return base;
+  // Exec context (`npm exec`, `pnpm dlx`, `bunx`, ...): `--package`/`-p` take a value for every runner.
+  return {
+    ...base,
+    valueLong: new Set([...base.valueLong, "--package"]),
+    valueShort: new Set([...base.valueShort, "p"]),
+    boolShort: new Set([...base.boolShort].filter((c) => c !== "p")),
+  };
+}
 /** Subcommands that implicitly run the same-named script. */
 const ALIAS_SCRIPT_SUBS = new Set(["start", "stop", "restart"]);
 /** Subcommands that execute an external/local binary target rather than a script. */
@@ -110,8 +184,26 @@ interface FlagScan {
   unverifiable: boolean;
 }
 
-/** Scan flag tokens starting at `i`; known value-flags consume their value too. Stops at the first positional token (or just past a `--` separator). */
-function scanFlags(tokens: string[], i: number): FlagScan {
+/** Parse a single-dash bundle char-wise: a value short consumes the rest of the token (attached value) or, if last, the next token; an unknown char is unverifiable (fail-closed). */
+function scanShortBundle(flag: string, table: FlagTable): { consumesNext: boolean; unverifiable: boolean } {
+  const chars = flag.slice(1).split("");
+  for (let k = 0; k < chars.length; k += 1) {
+    const ch = chars[k]!;
+    if (table.valueShort.has(ch)) {
+      return { consumesNext: k === chars.length - 1, unverifiable: false };
+    }
+    if (!table.boolShort.has(ch)) return { consumesNext: false, unverifiable: true };
+  }
+  return { consumesNext: false, unverifiable: false };
+}
+
+/**
+ * Scan flag tokens starting at `i` for `runner` in `context`; known value-flags consume their value too. Stops at the first positional token (or just past a `--` separator). Unclassifiable space-form flags mark the scan unverifiable without consuming the next token (the following positional still becomes the scan index, but the owner is blocked fail-closed).
+ */
+function scanFlags(tokens: string[], i: number, runner: string, context: FlagContext, scripts: Record<string, unknown> = {}): FlagScan {
+  // npm parses its own flags anywhere before the script name in `npm run [--flags] <script>`, ignoring unknown ones, so an unknown flag there does not consume the script token when that token names a local script.
+  if (runner === "npm" && context === "afterRun") return scanNpmAfterRunFlags(tokens, i, scripts);
+  const table = flagTableFor(runner, context);
   let j = i;
   let unverifiable = false;
   while (j < tokens.length) {
@@ -121,20 +213,80 @@ function scanFlags(tokens: string[], i: number): FlagScan {
       j += 1;
       break;
     }
+    const name = flag.split("=")[0]!;
+    if (WORKSPACE_SELECTORS.has(name)) unverifiable = true;
     if (flag.includes("=")) {
       j += 1;
       continue;
     }
-    if (VALUE_FLAGS.has(flag)) {
+    if (/^-[A-Za-z]+$/.test(flag) && !flag.startsWith("--")) {
+      const bundle = scanShortBundle(flag, table);
+      unverifiable = unverifiable || bundle.unverifiable;
+      j += bundle.consumesNext && j + 1 < tokens.length ? 2 : 1;
+      continue;
+    }
+    if (table.valueLong.has(flag)) {
       j += 1;
       if (j < tokens.length) j += 1;
       continue;
     }
-    if (BOOL_FLAGS.has(flag) || /^--no-[A-Za-z]/.test(flag) || (/^-[A-Za-z]+$/.test(flag) && !flag.startsWith("--"))) {
+    if (table.optBoolLong.has(flag)) {
+      j += 1;
+      if (tokens[j] === "true" || tokens[j] === "false") j += 1;
+      continue;
+    }
+    if (table.boolLong.has(flag) || /^--no-[A-Za-z]/.test(flag)) {
       j += 1;
       continue;
     }
     unverifiable = true;
+    j += 1;
+  }
+  return { index: j, unverifiable };
+}
+
+/** After-`run` flag scan for npm only (see scanFlags note): known flags parse per the npm table; an unknown space-form flag is skipped without consuming the next token, which is then preferred as the script target when it names a local script — otherwise the scan is unverifiable. */
+function scanNpmAfterRunFlags(tokens: string[], i: number, scripts: Record<string, unknown>): FlagScan {
+  const table = flagTableFor("npm", "afterRun");
+  let j = i;
+  let unverifiable = false;
+  while (j < tokens.length) {
+    const flag = tokens[j];
+    if (!flag || !flag.startsWith("-") || flag === "-") break;
+    if (flag === "--") {
+      j += 1;
+      break;
+    }
+    const name = flag.split("=")[0]!;
+    if (WORKSPACE_SELECTORS.has(name)) unverifiable = true;
+    if (flag.includes("=")) {
+      j += 1;
+      continue;
+    }
+    if (/^-[A-Za-z]+$/.test(flag) && !flag.startsWith("--")) {
+      const bundle = scanShortBundle(flag, table);
+      unverifiable = unverifiable || bundle.unverifiable;
+      j += bundle.consumesNext && j + 1 < tokens.length ? 2 : 1;
+      continue;
+    }
+    if (table.valueLong.has(flag)) {
+      j += 1;
+      if (j < tokens.length) j += 1;
+      continue;
+    }
+    if (table.optBoolLong.has(flag)) {
+      j += 1;
+      if (tokens[j] === "true" || tokens[j] === "false") j += 1;
+      continue;
+    }
+    if (table.boolLong.has(flag) || /^--no-[A-Za-z]/.test(flag)) {
+      j += 1;
+      continue;
+    }
+    // Unknown `--xxx`: do not consume the next token; it is the script target iff it names a local script, else unverifiable.
+    const next = tokens[j + 1];
+    const nextClean = next ? cleanRefToken(next) : undefined;
+    if (!(nextClean && nextClean in scripts)) unverifiable = true;
     j += 1;
   }
   return { index: j, unverifiable };
@@ -164,7 +316,7 @@ interface RunnerInvocation {
 }
 
 /** Parse every runner invocation in `body` (one segment at a time) into kind + raw target token. */
-function runnerInvocations(body: string): RunnerInvocation[] {
+function runnerInvocations(body: string, scripts: Record<string, unknown> = {}): RunnerInvocation[] {
   const out: RunnerInvocation[] = [];
   for (const tokens of bodySegmentTokens(body)) {
     for (let i = 0; i < tokens.length; i += 1) {
@@ -177,34 +329,38 @@ function runnerInvocations(body: string): RunnerInvocation[] {
       let target: string | undefined;
       let end = i;
       if (base === "npx" || base === "bunx") {
-        const scan = scanFlags(tokens, i + 1);
+        const scan = scanFlags(tokens, i + 1, base, "exec", scripts);
         unverifiable = scan.unverifiable;
         kind = "exec";
         target = tokens[scan.index];
         end = scan.index;
       } else {
-        const scan = scanFlags(tokens, i + 1);
+        const scan = scanFlags(tokens, i + 1, base, "pre", scripts);
         unverifiable = scan.unverifiable;
         const sub = tokens[scan.index];
         end = scan.index;
         if (!sub) {
           // Runner with no subcommand token (e.g. bare `npm`): nothing to reference.
         } else if (sub === "test" || sub === "t") {
+          // Workspace-qualified alias runs (`npm --workspace=pkg test`) are already unverifiable via the selector scan.
           target = "test";
         } else if (ALIAS_SCRIPT_SUBS.has(sub)) {
           target = sub;
         } else if (sub === "run" || sub === "run-script") {
-          const after = scanFlags(tokens, scan.index + 1);
+          const after = scanFlags(tokens, scan.index + 1, base, "afterRun", scripts);
           unverifiable = unverifiable || after.unverifiable;
           kind = "script";
           target = tokens[after.index];
           end = after.index;
         } else if (EXEC_SUBS.has(sub)) {
-          const after = scanFlags(tokens, scan.index + 1);
+          const after = scanFlags(tokens, scan.index + 1, base, "exec", scripts);
           unverifiable = unverifiable || after.unverifiable;
           kind = "exec";
           target = tokens[after.index];
           end = after.index;
+        } else if (base === "yarn" && (sub === "workspace" || sub === "workspaces")) {
+          // `yarn workspace <pkg> run <script>` / `yarn workspaces foreach run <script>` execute in other packages; a local trace cannot verify them — fail-closed.
+          unverifiable = true;
         } else if (base === "yarn" && !YARN_BUILTINS.has(sub)) {
           target = sub;
         }
@@ -226,7 +382,7 @@ function referencedScriptNames(body: string, scripts: Record<string, unknown> = 
       refs.push(name);
     }
   };
-  for (const inv of runnerInvocations(body)) {
+  for (const inv of runnerInvocations(body, scripts)) {
     if (!inv.target) continue;
     if (inv.kind === "exec") {
       // exec-family (`npm exec|x`, `pnpm dlx`, `yarn exec`, `bunx <name>`, `npx <name>`) runs a
@@ -253,8 +409,8 @@ function referencedScriptNames(body: string, scripts: Record<string, unknown> = 
  * `pnpm --filter pkg run x`, `npm --script-shell /bin/sh run x`). Fail-closed: the
  * owning script is blocked.
  */
-function hasDynamicRunnerRef(body: string): boolean {
-  for (const inv of runnerInvocations(body)) {
+function hasDynamicRunnerRef(body: string, scripts: Record<string, unknown> = {}): boolean {
+  for (const inv of runnerInvocations(body, scripts)) {
     if (inv.unverifiable || inv.hasExpansion) return true;
   }
   for (const tokens of bodySegmentTokens(body)) {
@@ -296,7 +452,7 @@ type CleanMemo = Map<string, CleanMemoEntry>;
 
 interface BlockedOutcome {
   reason: string | null;
-  /** True when the exploration relied on a cycle shortcut (revisiting an ancestor) — such clean results are path-dependent and must not be memoized. */
+  /** True when the exploration relied on a cycle shortcut (revisiting an ancestor) — such results are path-dependent and must not be memoized as clean. */
   shortcutUsed: boolean;
 }
 
@@ -304,8 +460,10 @@ interface BlockedOutcome {
  * Return a human-readable reason if `name` is blocked directly, via a dynamic/
  * unverifiable runner reference, via one of its pre/post lifecycle scripts, or
  * transitively via runner references (`npm/pnpm/yarn/bun run` / `test` / implicit
- * aliases / exec targets) in its (or a lifecycle script's) body. Cycle-safe via a
- * path-based visited set plus a clean-result memo; the safety cap
+ * aliases / exec targets) in its (or a lifecycle script's) body. A reference back
+ * to an ancestor on the current path is a cycle: the real runner would recurse
+ * forever, so it blocks fail-closed instead of shortcutting clean. Clean results
+ * are memoized; the safety cap
  * (MAX_TRANSITIVE_DEPTH / expansion budget) fails closed: a chain that cannot be
  * fully verified within the cap blocks its parent.
  */
@@ -317,7 +475,12 @@ function blockedReasonFor(
   budget: ExpansionBudget,
   memo: CleanMemo,
 ): BlockedOutcome {
-  if (path.has(name)) return { reason: null, shortcutUsed: true };
+  if (path.has(name)) {
+    return {
+      reason: `script "${name}" is blocked by E2E policy because it is part of a cyclic runner-reference chain (a script reachable from itself would recurse forever under the real runner) — fail-closed`,
+      shortcutUsed: true,
+    };
+  }
   if (!(name in scripts)) {
     if (matchesBlocked(name)) {
       return {
@@ -328,7 +491,7 @@ function blockedReasonFor(
     return { reason: null, shortcutUsed: false };
   }
   if (isDirectlyBlocked(name, scripts)) return { reason: directBlockedReason(name, scripts), shortcutUsed: false };
-  if (hasDynamicRunnerRef(scriptBody(scripts, name))) {
+  if (hasDynamicRunnerRef(scriptBody(scripts, name), scripts)) {
     return {
       reason: `script "${name}" is blocked by E2E policy because it uses a dynamic or unverifiable runner reference (e.g. npm run $VAR, or an unknown space-form flag) that cannot be statically verified — fail-closed`,
       shortcutUsed: false,
@@ -397,7 +560,13 @@ interface BlockedEntry {
  * or null when none is found up to the boundary.
  */
 function findPackageRoot(targetCwd: string): string | null {
-  let dir = resolve(targetCwd);
+  // Canonicalize first: ascending lexically from a symlinked path would cross the git-root boundary into unrelated parents.
+  let dir: string;
+  try {
+    dir = fsRealpath(resolve(targetCwd));
+  } catch {
+    dir = resolve(targetCwd);
+  }
   for (;;) {
     if (fsExists(join(dir, "package.json"))) return dir;
     if (fsExists(join(dir, ".git"))) return null;
@@ -604,22 +773,88 @@ function truncateDetail(text: string, maxChars = MAX_DETAIL_CHARS): string {
   return `${headText}\n${marker}\n${tailText}`;
 }
 
+/** Split a script body on `&&`/`||`/`;`/newlines outside quotes (simple single/double-quote state machine, backslash escapes respected outside single quotes). */
+function splitShellSegments(body: string): string[] {
+  const segments: string[] = [];
+  let current = "";
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i]!;
+    if (ch === "\\" && !inSingle && i + 1 < body.length) {
+      current += ch + body[i + 1];
+      i += 1;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      current += ch;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      current += ch;
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      if ((ch === "&" && body[i + 1] === "&") || (ch === "|" && body[i + 1] === "|")) {
+        segments.push(current);
+        current = "";
+        i += 1;
+        continue;
+      }
+      if (ch === ";" || ch === "\n") {
+        segments.push(current);
+        current = "";
+        if (ch === "\n" && body[i + 1] === "\r") i += 1;
+        continue;
+      }
+      if (ch === "\r" && body[i + 1] === "\n") {
+        segments.push(current);
+        current = "";
+        i += 1;
+        continue;
+      }
+    }
+    current += ch;
+  }
+  segments.push(current);
+  return segments.map((s) => s.trim()).filter((s) => s.length > 0);
+}
+
+/** True when the segment contains a `>` redirection or `|` pipe outside quotes. */
+function hasUnquotedPipeOrRedirect(segment: string): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (ch === "\\" && !inSingle) {
+      i += 1;
+      continue;
+    }
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle) inDouble = !inDouble;
+    else if (!inSingle && !inDouble && (ch === ">" || ch === "|")) return true;
+  }
+  return false;
+}
+
 function isNoOpScript(body: string): boolean {
   const trimmed = body.trim();
   if (!trimmed) return true;
-  const segments = trimmed
-    .split(/&&|\|\||;|\r?\n/)
-    .map((segment) => segment.trim())
-    .filter((segment) => segment.length > 0);
+  const segments = splitShellSegments(trimmed);
   if (segments.length === 0) return true;
   // Pure-noop only when EVERY segment is a bare `true`/`:`/`echo …`/`exit 0` with no
   // expansion at all: any `$` or backtick (command/variable substitution, e.g.
   // `: $(touch X)`, `echo $HOME` expansion-bearing) can execute/side-effect, so such
   // a segment is never noop-classified — it falls through to status-by-exit-code.
+  // A segment with a redirection (`>`) or pipe (`|`) also has side effects
+  // (`echo x > f`, `echo x | tee f`, `: > f`) and is never noop-classified.
   return segments.every(
     (segment) =>
       !segment.includes("$") &&
       !segment.includes("`") &&
+      !hasUnquotedPipeOrRedirect(segment) &&
       /^(?:true(?:\s.*)?|:(?:\s.*)?|echo(?:\s.*)?|exit\s+0)$/s.test(segment),
   );
 }

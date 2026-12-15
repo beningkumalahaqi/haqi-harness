@@ -15,6 +15,8 @@ export interface RouteDecision {
   expectedWorkflow: string;
   acceptanceCriteria: string;
   clarificationNeeded: boolean;
+  /** True when the normalized task exceeded the scoring cap; signals past the cap are unscored (explicit/risk still scan the full text). */
+  truncated: boolean;
 }
 
 const KARPATHY_SIGNALS: Array<[RegExp, number, string]> = [
@@ -33,7 +35,8 @@ const PSTACK_SIGNALS: Array<[RegExp, number, string]> = [
   [/\b(?:multiple\s+components?|across\s+(?:the|multiple|all)|refactor\w*\s+(?:the\s+)?whole|investigat\w*\s+(?:the\s+)?whole|entire|whole|broad(?:ly|en|ened|ening)?)\b/i, 2, "broad multi-component scope"],
   [/(?:\bcomplex\s+(?:bug\w*|investigat\w*|issue\w*)\b|\broot\s+cause\s+across\b|\bsystematic\w*\b)/i, 2, "complex investigation"],
   [/\b(?:playbook\w*|lifecycle|swarm\w*|arena)\b/i, 1, "explicit comprehensive workflow"],
-  [/\b(?:spann\w*|full[- ]stack\w*|frontend.*backend.*infra\w*|multiple\s+subsystems?)\b/i, 2, "spans multiple subsystems"],
+  // NOTE: frontend+backend+infra co-occurrence is checked indexOf-based (see spanOccurrences); an unbounded `.*.*` chain here was quadratic (ReDoS).
+  [/\b(?:spann\w*|full[- ]stack\w*|multiple\s+subsystems?)\b/i, 2, "spans multiple subsystems"],
 ];
 
 const MATT_SIGNALS: Array<[RegExp, number, string]> = [
@@ -41,7 +44,7 @@ const MATT_SIGNALS: Array<[RegExp, number, string]> = [
   [/(?:\btdd\b|\btest\w*[- ](?:driven|first)\b|\btests?\s+first\b|\bregression\s+tests?\b|\bfailing\s+tests?\b)/i, 3, "TDD/regression-test focused"],
   [/\b(?:bug\s+fix\w*|fix\s+the\s+bug\w*|fix\s+bug\w*|regressions?|non[- ]trivial\w*)\b/i, 2, "bug fix needing regression tests"],
   [/\b(?:refactor(?:s|ed|ing|ings)?|restructur(?:e|es|ed|ing|ings)?|extract(?:s|ed|ing|ions?)?)\b/i, 1, "behavior-constrained refactoring"],
-  [/\b(?:add(?:s|ed|ing)?|build(?:s|ed|ing)?|creat(?:e|es|ed|ing|ions?)?|develop(?:s|ed|ing|ments?)?)\b.*\b(?:endpoints?|service(?:s|d|ing)?|modules?|handlers?|rout(?:e|es|ed|ing|ings)?)\b/i, 2, "API/service implementation"],
+  [/\b(?:add(?:s|ed|ing)?|build(?:s|ed|ing)?|creat(?:e|es|ed|ing|ions?)?|develop(?:s|ed|ing|ments?)?)\b.{0,120}?\b(?:endpoints?|service(?:s|d|ing)?|modules?|handlers?|rout(?:e|es|ed|ing|ings)?)\b/i, 2, "API/service implementation"],
 ];
 
 // Bounded "auth": "authentication"/"authorization"/bare "auth", but not "author".
@@ -73,35 +76,52 @@ const HOMOGLYPHS: Record<string, string> = {
   "\u0405": "S", "\u0454": "e", "\u0404": "E", "\u0131": "i", "\u017F": "s",
 };
 
-/** NFKC folds fullwidth/math alphanumerics; NFKD + mark stripping folds accents (mátt -> matt). */
+/** NFKC folds fullwidth/math alphanumerics; NFKD + mark stripping folds accents (mátt -> matt).
+ * Underscores are PRESERVED here (not turned into spaces): tokenize/segment logic treats
+ * `then_fix` as one token, while scoring regexes run on a position-aligned space-substituted
+ * copy (see classifyTask/detectConstraints). */
 function normalizeTask(task: string): string {
-  return task
+  // Fold apostrophe look-alikes BEFORE NFKC/NFKD: U+00B4 (´) decomposes to space+mark under
+  // NFKC and would otherwise become a word separator ("don t"), defeating negation folding.
+  const preFolded = task.replace(/[\u00B4\u02BC\u02B9\u02C8\u02CA\uFF07]/g, "'");
+  return preFolded
     .normalize("NFKC")
     .replace(/[\u200B-\u200D\u2060\uFEFF]/g, "")
     .normalize("NFKD")
     .replace(/\p{M}/gu, "")
     .replace(/[^\x00-\x7F]/g, (ch) => HOMOGLYPHS[ch] ?? ch)
-    .replace(/_/g, " ")
-    .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'")
+    .replace(/[\u2018\u2019\u201A\u201B\u2032\u02BC\u02B9]/g, "'")
+    // Backtick used as an apostrophe inside a word ("don`t"): fold only between letters so
+    // genuine code-span delimiters (`matt`) are untouched.
+    .replace(/(?<=[A-Za-z])`(?=[A-Za-z])/g, "'")
     .replace(/[\u201C\u201D\u00AB\u00BB]/g, '"')
     .replace(/[\u2010-\u2015\u2212]/g, "-")
     .replace(/\s+/g, " ")
     .trim();
 }
 
-const EXPLICIT_NEG_RE = /\b(?:never|don'?t|do\s+not|not|without|whether|avoid|refrain\s+from)\b/gi;
+const EXPLICIT_NEG_RE = /\b(?:never|don'?t|do\s+not|not|no|without|whether|avoid|refrain\s+from)\b/gi;
 const SIGNAL_NEG_RE = /\b(?:never|don'?t|do\s+not|not|no|without|avoid|refrain\s+from)\b/gi;
 
-// Scoring runs on at most this many normalized chars; signals past the cap are ignored.
+// Scoring runs on at most this many normalized chars; signals past the cap are ignored for
+// scoring, but explicit mentions and high-risk terms are scanned on the full text, and the
+// decision reports `truncated` so callers can see the cap was hit.
 const MAX_SCORED_CHARS = 50_000;
 // Signal suppression window: a negation suppresses hits within this many tokens after it, same segment.
 const SIGNAL_NEG_WINDOW = 6;
+// Chain suppression: a suppressed hit also suppresses signal hits within this many tokens after it
+// (same segment), so stacked modifiers ("comprehensive redesign") cannot escape the window.
+const SIGNAL_CHAIN_WINDOW = 3;
+// frontend/backend/infra co-occurrence: all three anchors within this many chars (any order).
+const SPAN_WINDOW_CHARS = 200;
 
 interface WordToken { start: number; end: number; lower: string }
 
+/** Tokens treat `_` as a word char, so `then_fix` is ONE token (no segment break); scoring
+ * regexes run on a space-substituted copy whose positions align 1:1 with this text. */
 function tokenize(text: string): WordToken[] {
   const out: WordToken[] = [];
-  for (const m of text.matchAll(/[A-Za-z0-9]+(?:'[A-Za-z]+)?/g)) {
+  for (const m of text.matchAll(/[A-Za-z0-9_]+(?:'[A-Za-z]+)?/g)) {
     out.push({ start: m.index ?? 0, end: (m.index ?? 0) + m[0].length, lower: m[0].toLowerCase() });
   }
   return out;
@@ -144,14 +164,21 @@ function buildSegmentAt(text: string, tokenBreakStarts?: ReadonlySet<number>): I
   return seg;
 }
 
-function signalBreakStarts(tokens: WordToken[]): Set<number> {
+function signalBreakStarts(text: string, tokens: WordToken[]): Set<number> {
   const starts = new Set<number>();
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i]!;
-    if (tok.lower === "but" || tok.lower === "then") starts.add(tok.start);
-    else if (tok.lower === "to" && i > 0 && ["karpathy", "matt", "pstack", "pocock"].includes(tokens[i - 1]!.lower)) starts.add(tok.start);
+    // Hyphen-joined compounds ("then-fix", "fix-then") are not standalone clause words: no break.
+    const hyphenJoined = text.charAt(tok.start - 1) === "-" || text.charAt(tok.end) === "-";
+    if ((tok.lower === "but" || tok.lower === "then") && !hyphenJoined) starts.add(tok.start);
+    else if (tok.lower === "to" && i > 0 && ["karpathy", "matt", "pstack", "pocock"].includes(tokens[i - 1]!.lower.split("_").pop() ?? "")) starts.add(tok.start);
   }
   return starts;
+}
+
+/** Specialist names (last segment of an underscore-joined token also counts, e.g. `matt_pocock`). */
+function isSpecialistToken(lower: string): boolean {
+  return ["karpathy", "matt", "pstack", "pocock"].includes(lower.split("_").pop() ?? lower);
 }
 
 interface NegEvent { start: number; end: number; endToken: number; segment: number }
@@ -159,12 +186,13 @@ interface NegationIndex { segmentAt: Int32Array; tokens: WordToken[]; events: Ne
 
 /**
  * All non-idiom negations in one pass. Idioms differ by mode: mentions forgive
- * "never mind"; signals forgive "without doubt"/"no doubt"/"not only" but treat
+ * "never mind"; both modes forgive "without doubt"/"no doubt" (mention mode needs the
+ * latter now that `no` negates mentions); signals forgive "not only" but treat
  * "never mind X" as cancelling X, so it still suppresses X's signals.
  */
 function buildNegationIndex(text: string, re: RegExp, mode: "signal" | "mention"): NegationIndex {
   const tokens = tokenize(text);
-  const segmentAt = buildSegmentAt(text, mode === "signal" ? signalBreakStarts(tokens) : undefined);
+  const segmentAt = buildSegmentAt(text, mode === "signal" ? signalBreakStarts(text, tokens) : undefined);
   const events: NegEvent[] = [];
   const negRe = new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`);
   for (const m of text.matchAll(negRe)) {
@@ -174,18 +202,25 @@ function buildNegationIndex(text: string, re: RegExp, mode: "signal" | "mention"
     if (endToken < 0) continue;
     const word = m[0].toLowerCase().replace(/\s+/g, " ");
     const next = tokens[endToken + 1];
-    const excepted = next !== undefined && segmentAt[next.start] === segmentAt[start] &&
-      ((word === "without" && next.lower === "doubt") ||
-        (word === "not" && next.lower === "only") ||
-        (mode === "signal" && word === "no" && next.lower === "doubt") ||
-        (mode === "mention" && word === "never" && next.lower === "mind"));
+    // Idiom partner may be the next token OR the tail of an underscore-joined token
+    // ("no_doubt"): tokens treat `_` as a word char while the negation regex sees spaces.
+    const endParts = tokens[endToken]!.lower.split("_");
+    const followedBy = (w: string) => next?.lower === w || (endParts.length > 1 && endParts[endParts.length - 1] === w);
+    const sameSegment = (next !== undefined && segmentAt[next.start] === segmentAt[start]) || endParts.length > 1;
+    const excepted = sameSegment &&
+      ((word === "without" && followedBy("doubt")) ||
+        (word === "not" && followedBy("only")) ||
+        (word === "no" && followedBy("doubt")) ||
+        (mode === "mention" && word === "never" && followedBy("mind")));
     if (!excepted) events.push({ start, end, endToken, segment: segmentAt[start]! });
   }
   return { segmentAt, tokens, events };
 }
 
-/** True if an active negation ends at or before `pos`, in the same segment, within `maxTokenDistance` tokens of the token at `pos`. */
-function isSuppressed(idx: NegationIndex, pos: number, maxTokenDistance: number, minPos = 0): boolean {
+/** True if an active negation ends at or before `pos`, in the same segment, within `maxTokenDistance` tokens of the token at `pos`.
+ * `resetAfterToken`: negations ending at/before that token index do not suppress (a purpose-`to`
+ * boundary intervenes — see classifyTask); -1 disables the reset. */
+function isSuppressed(idx: NegationIndex, pos: number, maxTokenDistance: number, minPos = 0, resetAfterToken = -1): boolean {
   const hitToken = tokenIndexAt(idx.tokens, pos);
   if (hitToken < 0) return false;
   let lo = 0, hi = idx.events.length;
@@ -196,12 +231,62 @@ function isSuppressed(idx: NegationIndex, pos: number, maxTokenDistance: number,
   const hitSegment = idx.segmentAt[pos] ?? 0;
   for (let i = lo - 1; i >= 0; i--) {
     const ev = idx.events[i]!;
+    if (ev.endToken <= resetAfterToken) break;
     if (ev.start < minPos) break;
     if (hitToken - ev.endToken > maxTokenDistance) break;
     if (ev.segment !== hitSegment) break;
     return true;
   }
   return false;
+}
+
+/** True if any negation ends before `toTokenIdx` within `maxTokenDistance` of the hit at `pos`,
+ * ignoring segments (used for the specialist+to asymmetric rule, where a segment break intervenes). */
+function hasNegBeforeToken(idx: NegationIndex, pos: number, maxTokenDistance: number, toTokenIdx: number): boolean {
+  const hitToken = tokenIndexAt(idx.tokens, pos);
+  if (hitToken < 0) return false;
+  let lo = 0, hi = idx.events.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (idx.events[mid]!.end <= pos) lo = mid + 1; else hi = mid;
+  }
+  for (let i = lo - 1; i >= 0; i--) {
+    const ev = idx.events[i]!;
+    if (hitToken - ev.endToken > maxTokenDistance) break;
+    if (ev.endToken < toTokenIdx) return true;
+  }
+  return false;
+}
+
+/** Linear indexOf scan: positions where all three anchors occur within SPAN_WINDOW_CHARS (any order).
+ * Replaces the old `frontend.*backend.*infra` regex, whose backtracking was quadratic on
+ * anchor-dense text. Returns one window-start position per qualifying window step. */
+function spanOccurrences(lowerText: string): number[] {
+  const kinds = ["frontend", "backend", "infra"] as const;
+  const anchors: Array<{ pos: number; kind: number }> = [];
+  for (let k = 0; k < kinds.length; k++) {
+    const needle = kinds[k]!;
+    for (let p = lowerText.indexOf(needle); p >= 0; p = lowerText.indexOf(needle, p + needle.length)) {
+      anchors.push({ pos: p, kind: k });
+    }
+  }
+  anchors.sort((a, b) => a.pos - b.pos);
+  const out: number[] = [];
+  const counts = [0, 0, 0];
+  let have = 0, left = 0;
+  for (let right = 0; right < anchors.length; right++) {
+    const ra = anchors[right]!;
+    if (counts[ra.kind] === 0) have++;
+    counts[ra.kind] = counts[ra.kind]! + 1;
+    while (have === 3) {
+      const la = anchors[left]!;
+      if (ra.pos - la.pos <= SPAN_WINDOW_CHARS) out.push(la.pos);
+      counts[la.kind] = counts[la.kind]! - 1;
+      if (counts[la.kind] === 0) have--;
+      left++;
+    }
+  }
+  return out;
 }
 
 /**
@@ -255,8 +340,11 @@ function stripQuotedSpans(text: string): string {
   return out.join("");
 }
 
-function detectConstraints(input: string): { constraints: string[]; explicitInText?: SpecialistId } {
-  const task = normalizeTask(input).slice(0, MAX_SCORED_CHARS);
+/** `fullNormalized` is the complete normalized task (underscores preserved). Explicit-mention
+ * scanning runs on the FULL text (cheap linear regexes) so a mention past the scoring cap still
+ * counts; the minimal/investigate/plan restriction checks use the capped, space-substituted copy. */
+function detectConstraints(fullNormalized: string): { constraints: string[]; explicitInText?: SpecialistId } {
+  const task = fullNormalized.slice(0, MAX_SCORED_CHARS).replace(/_/g, " ");
   const constraints: string[] = [];
   let explicitInText: SpecialistId | undefined;
 
@@ -266,9 +354,11 @@ function detectConstraints(input: string): { constraints: string[]; explicitInTe
   // clause-wide (any earlier negation in the segment, since the previous mention); idiom
   // negations ("never mind" etc.) do not negate. The `using` form with a possessive name
   // ("using karpathy's approach") is not explicit.
-  const explicitTask = stripQuotedSpans(task);
+  const explicitRaw = stripQuotedSpans(fullNormalized);
+  // Regex sees spaces; negation tokens come from the underscore-preserving copy (positions align 1:1).
+  const explicitTask = explicitRaw.replace(/_/g, " ");
   const explicitRe = /\b(use|using)\s+(karpathy|matt(?:\s+pocock)?|pstack)\b(?!\.[A-Za-z])|\broute\w*\s+(?:(?:this\s+task|this|it|the\s+task)\s+)?to\s+(karpathy|matt(?:\s+pocock)?|pstack)\b(?!\.[A-Za-z])|\bassign\w*\s+(?:(?:this\s+task|this|it)\s+)?(?:to\s+)?(karpathy|matt(?:\s+pocock)?|pstack)\b(?!\.[A-Za-z])|\b(?:let|have)\s+(karpathy|matt(?:\s+pocock)?|pstack)\s+handle\b/gi;
-  const negIndex = buildNegationIndex(explicitTask, EXPLICIT_NEG_RE, "mention");
+  const negIndex = buildNegationIndex(explicitRaw, EXPLICIT_NEG_RE, "mention");
   let prevEnd = 0;
   for (const match of explicitTask.matchAll(explicitRe)) {
     const raw = match[2] ?? match[3] ?? match[4] ?? match[5];
@@ -310,35 +400,103 @@ function detectConstraints(input: string): { constraints: string[]; explicitInTe
  * strictly top (ties/insufficient signal -> matt conservative + clarificationNeeded).
  * High behavioral risk escalates karpathy -> matt unless the user explicitly named the specialist.
  * Classification/complexity/risk are derived from the task signals, not from the chosen agent.
+ * Scoring signals are capped at MAX_SCORED_CHARS (`truncated` reports this), but explicit
+ * mentions and high-risk terms scan the full text; truncated non-explicit decisions clarify.
  */
 export function classifyTask(task: string, explicitAgent?: SpecialistId): RouteDecision {
-  const text = normalizeTask(task).slice(0, MAX_SCORED_CHARS);
+  const fullText = normalizeTask(task);
+  const truncated = fullText.length > MAX_SCORED_CHARS;
+  const text = fullText.slice(0, MAX_SCORED_CHARS);
   // Signals score on quote-stripped text so quoted negations/examples cannot suppress or create hits.
-  const scoreText = stripQuotedSpans(text);
-  const negIndex = buildNegationIndex(scoreText, SIGNAL_NEG_RE, "signal");
+  // Scoring regexes see a space-substituted copy (underscores preserved for tokenize/segments);
+  // substitution is 1 char -> 1 char, so positions align between the two copies.
+  const scoreRaw = stripQuotedSpans(text);
+  const scoreText = scoreRaw.replace(/_/g, " ");
+  const negIndex = buildNegationIndex(scoreRaw, SIGNAL_NEG_RE, "signal");
   const scores: Record<SpecialistId, number> = { karpathy: 0, matt: 0, pstack: 0 };
   const hits: Record<SpecialistId, string[]> = { karpathy: [], matt: [], pstack: [] };
-  const apply = (table: Array<[RegExp, number, string]>, agent: SpecialistId) => {
+
+  // Collect every signal occurrence, then judge suppression in document order so chain
+  // propagation and purpose-`to` resets see hits in the order they appear in the text.
+  interface Occurrence { pos: number; tokenIdx: number; rowKey: string; agent: SpecialistId; weight: number; label: string }
+  const occurrences: Occurrence[] = [];
+  const rowMeta = new Map<string, { agent: SpecialistId; weight: number; label: string }>();
+  const collect = (table: Array<[RegExp, number, string]>, agent: SpecialistId) => {
     for (const [re, w, label] of table) {
+      const rowKey = `${agent}#${rowMeta.size}`;
+      rowMeta.set(rowKey, { agent, weight: w, label });
       const globalRe = new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`);
-      let hit = false;
       for (const m of scoreText.matchAll(globalRe)) {
         const at = m.index ?? 0;
-        // A hit within the negation window (same segment, next few tokens) does not count.
-        if (!isSuppressed(negIndex, at, SIGNAL_NEG_WINDOW)) {
-          hit = true;
-          break;
-        }
-      }
-      if (hit) {
-        scores[agent] += w;
-        hits[agent].push(label);
+        const tokenIdx = tokenIndexAt(negIndex.tokens, at);
+        if (tokenIdx >= 0) occurrences.push({ pos: at, tokenIdx, rowKey, agent, weight: w, label });
       }
     }
   };
-  apply(KARPATHY_SIGNALS, "karpathy");
-  apply(MATT_SIGNALS, "matt");
-  apply(PSTACK_SIGNALS, "pstack");
+  collect(KARPATHY_SIGNALS, "karpathy");
+  collect(MATT_SIGNALS, "matt");
+  collect(PSTACK_SIGNALS, "pstack");
+  // frontend+backend+infra co-occurrence (linear scan, no backtracking regex).
+  {
+    const rowKey = `pstack#${rowMeta.size}`;
+    rowMeta.set(rowKey, { agent: "pstack", weight: 2, label: "spans multiple subsystems" });
+    for (const at of spanOccurrences(scoreText.toLowerCase())) {
+      const tokenIdx = tokenIndexAt(negIndex.tokens, at);
+      if (tokenIdx >= 0) occurrences.push({ pos: at, tokenIdx, rowKey, agent: "pstack", weight: 2, label: "spans multiple subsystems" });
+    }
+  }
+  occurrences.sort((a, b) => a.tokenIdx - b.tokenIdx || a.pos - b.pos);
+
+  // `to` boundaries: specialist+to is a segment break (signalBreakStarts) AND a negation reset;
+  // a purpose-`to` immediately after a suppressed signal hit also resets ("don't redesign to fix
+  // typo": redesign suppressed, typo scores). Tradeoff (documented): after specialist+to, the
+  // FIRST following token stays suppressed by a pre-`to` negation ("don't use pstack to redesign"
+  // -> redesign suppressed + chain), while later tokens score ("…to fix typo" -> typo scores).
+  const tokens = negIndex.tokens;
+  const specialistToTokens = new Set<number>();
+  for (let i = 1; i < tokens.length; i++) {
+    if (tokens[i]!.lower === "to" && isSpecialistToken(tokens[i - 1]!.lower)) specialistToTokens.add(i);
+  }
+  const firstAfterSpecialistTo = new Set<number>([...specialistToTokens].map((i) => i + 1));
+
+  const rowHit = new Set<string>();
+  const suppressedTokens = new Set<number>();
+  let lastSuppressedToken = -1;
+  let lastSuppressedPos = -1;
+  let resetAfterToken = -1;
+  let scanToken = -1;
+  for (const occ of occurrences) {
+    for (let t = scanToken + 1; t < occ.tokenIdx; t++) {
+      if (tokens[t]!.lower !== "to") continue;
+      if (specialistToTokens.has(t) || suppressedTokens.has(t - 1)) {
+        resetAfterToken = Math.max(resetAfterToken, t);
+        lastSuppressedToken = -1;
+        lastSuppressedPos = -1;
+      }
+    }
+    scanToken = Math.max(scanToken, occ.tokenIdx - 1);
+    const seg = negIndex.segmentAt[occ.pos] ?? 0;
+    let suppressed = isSuppressed(negIndex, occ.pos, SIGNAL_NEG_WINDOW, 0, resetAfterToken);
+    if (!suppressed && firstAfterSpecialistTo.has(occ.tokenIdx)) {
+      suppressed = hasNegBeforeToken(negIndex, occ.pos, SIGNAL_NEG_WINDOW, occ.tokenIdx - 1);
+    }
+    if (!suppressed && lastSuppressedToken >= 0 && occ.tokenIdx - lastSuppressedToken <= SIGNAL_CHAIN_WINDOW &&
+      (negIndex.segmentAt[lastSuppressedPos] ?? 0) === seg) {
+      suppressed = true;
+    }
+    if (suppressed) {
+      suppressedTokens.add(occ.tokenIdx);
+      lastSuppressedToken = occ.tokenIdx;
+      lastSuppressedPos = occ.pos;
+    } else {
+      rowHit.add(occ.rowKey);
+    }
+  }
+  for (const [rowKey, meta] of rowMeta) {
+    if (!rowHit.has(rowKey)) continue;
+    scores[meta.agent] += meta.weight;
+    hits[meta.agent].push(meta.label);
+  }
 
   const baseTotal = scores.karpathy + scores.matt + scores.pstack;
   // Length is only a weak tie-breaker signal; it must never be the sole signal (see insufficient below),
@@ -348,7 +506,7 @@ export function classifyTask(task: string, explicitAgent?: SpecialistId): RouteD
     hits.pstack.push("detailed/multi-part request");
   }
 
-  const { constraints, explicitInText } = detectConstraints(text);
+  const { constraints, explicitInText } = detectConstraints(fullText);
   let explicit: SpecialistId | undefined;
   if (explicitAgent) {
     // The --agent flag wins over any text mention; emit exactly one explicit constraint.
@@ -361,7 +519,8 @@ export function classifyTask(task: string, explicitAgent?: SpecialistId): RouteD
     explicit = explicitInText;
   }
 
-  const risk: RouteDecision["risk"] = HIGH_RISK_RE.test(text)
+  // High-risk terms scan the FULL text (linear regexes), so risk past the scoring cap still counts.
+  const risk: RouteDecision["risk"] = HIGH_RISK_RE.test(fullText.replace(/_/g, " "))
     ? "high"
     : scores.pstack >= 3 || scores.matt >= 3
       ? "medium"
@@ -419,7 +578,9 @@ export function classifyTask(task: string, explicitAgent?: SpecialistId): RouteD
     userConstraints: constraints,
     expectedWorkflow: EXPECTED_WORKFLOW[agent],
     acceptanceCriteria: ACCEPTANCE[agent],
-    clarificationNeeded: explicit ? false : ambiguous || insufficient,
+    // Truncated tasks may have decisive signals past the cap; flag for clarification unless explicit.
+    clarificationNeeded: explicit ? false : ambiguous || insufficient || truncated,
+    truncated,
   };
 }
 

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { accessSync, constants, existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { BrowserResult } from "./workflow-state.js";
@@ -233,6 +233,14 @@ export const agentBrowserVerifier: BrowserVerifier = {
       if (!snap.out.trim()) {
         return { status: "failed", reason: `blank snapshot: browser returned an empty snapshot for ${url}.` };
       }
+      // A non-empty snapshot of a browser/dev-server error page is not
+      // evidence the app rendered. Reject known error-page signatures
+      // (Chrome unreachable/ERR_* pages, HTTP 404/Not Found bodies).
+      const ERROR_SNAPSHOT_RE =
+        /(can'?t be reached|can not be reached|this site can’t be reached|\bERR_[A-Z][A-Z_]*\b|\b404\b|not found)/i;
+      if (ERROR_SNAPSHOT_RE.test(snap.out)) {
+        return { status: "failed", reason: `error-page snapshot: browser returned an error page for ${url}, not app content.` };
+      }
       let shot: string;
       try {
         mkdirSync(PATHS.logsDir, { recursive: true });
@@ -241,15 +249,35 @@ export const agentBrowserVerifier: BrowserVerifier = {
         if (!screenshot.ok) {
           return { status: "failed", reason: `screenshot failed: ${screenshot.out || "unknown error"}` };
         }
-        // Exit-ok is not evidence: the artifact must exist and be non-empty.
-        let shotSize = 0;
+        // Exit-ok is not evidence: the artifact must be a regular file
+        // (lstat — a pre-planted/tool-created symlink to a large file must
+        // not satisfy the size check), non-empty, with PNG or JPEG magic.
+        let shotProblem: string | null = null;
         try {
-          shotSize = statSync(shot).size;
+          const st = lstatSync(shot);
+          if (st.isSymbolicLink()) shotProblem = "is a symlink";
+          else if (!st.isFile()) shotProblem = "is not a regular file";
+          else if (st.size <= 0) shotProblem = "is empty";
+          else {
+            const fd = openSync(shot, "r");
+            try {
+              const head = Buffer.alloc(8);
+              const n = readSync(fd, head, 0, 8, 0);
+              const isPng =
+                n >= 8 &&
+                head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47 &&
+                head[4] === 0x0d && head[5] === 0x0a && head[6] === 0x1a && head[7] === 0x0a;
+              const isJpeg = n >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
+              if (!isPng && !isJpeg) shotProblem = "has no PNG/JPEG magic";
+            } finally {
+              closeSync(fd);
+            }
+          }
         } catch {
-          shotSize = 0;
+          shotProblem = "is missing";
         }
-        if (shotSize <= 0) {
-          return { status: "failed", reason: `screenshot missing or empty: ${shot}` };
+        if (shotProblem) {
+          return { status: "failed", reason: `screenshot invalid (${shotProblem}): ${shot}` };
         }
       } catch (err) {
         return { status: "failed", reason: `screenshot failed: ${err instanceof Error ? err.message : String(err)}` };

@@ -42,9 +42,14 @@ function readSkillContent(filePath: string): string | null {
   // escape via a symlink nor read past the cap.
   let fd: number | undefined;
   try {
-    const noFollow = (constants as unknown as Record<string, unknown>)["O_NOFOLLOW"];
+    const consts = constants as unknown as Record<string, unknown>;
+    const noFollow = consts["O_NOFOLLOW"];
+    // O_NONBLOCK: a regular->FIFO swap after lstat must not hang the open;
+    // the fstat isFile recheck below then rejects the FIFO.
+    const nonBlock = consts["O_NONBLOCK"];
     let flags = constants.O_RDONLY;
     if (typeof noFollow === "number") flags |= noFollow;
+    if (typeof nonBlock === "number") flags |= nonBlock;
     fd = openSync(filePath, flags);
     const fst = fstatSync(fd);
     if (!fst.isFile()) {

@@ -548,3 +548,122 @@ test("round3 fix7: version/domain dots are not clause breaks; domain names are n
   assert.equal(sentence.explicit, true);
   assert.equal(sentence.agent, "matt");
 });
+
+// --- adversarial audit round 4 fixes ---
+
+test("round4 fix1: frontend/backend/infra span check is linear (no ReDoS) and order-independent", () => {
+  const t0 = Date.now();
+  const d = classifyTask("frontend backend ".repeat(1500)); // ~25.5k chars, no infra anchor
+  assert.ok(Date.now() - t0 < 1000, `frontend/backend flood took ${Date.now() - t0}ms`);
+
+  const mixed = ("lorem ipsum frontend backend dolor sit amet consectetur adipiscing elit ").repeat(800).slice(0, 50000);
+  const t1 = Date.now();
+  classifyTask(mixed);
+  assert.ok(Date.now() - t1 < 1000, `50k mixed filler took ${Date.now() - t1}ms`);
+
+  // All three anchors within a 200-char window, any order, still signal pstack.
+  const spans = classifyTask("large infrastructure backend frontend platform overhaul");
+  assert.equal(spans.agent, "pstack");
+  assert.ok(spans.scores.pstack >= 5); // large(3) + spans-multiple-subsystems(2)
+
+  // Bounded crossing: add...endpoint only counts within 120 chars.
+  const far = classifyTask("add " + "filler ".repeat(40) + "endpoint for profiles");
+  assert.equal(far.scores.matt, 2); // endpoint row only; bounded add.* row does not reach
+  assert.ok(classifyTask("add endpoint for profiles").scores.matt >= 4);
+});
+
+test("round4 fix2: explicit + high-risk scan full text past cap; truncated reported", () => {
+  const filler = "lorem ipsum dolor sit amet consectetur adipiscing elit ".repeat(1100).slice(0, 50100);
+  assert.ok(filler.length > 50000);
+
+  const d = classifyTask(filler + " use karpathy fix typo");
+  assert.equal(d.agent, "karpathy");
+  assert.equal(d.explicit, true);
+  assert.equal(d.truncated, true);
+  assert.equal(d.clarificationNeeded, false); // explicit found in full scan
+
+  const risky = classifyTask(filler + " payment auth login");
+  assert.equal(risky.risk, "high");
+  assert.equal(risky.truncated, true);
+
+  // Truncated without explicit: decisive capped signal still routes, but clarification is flagged.
+  const capped = classifyTask("fix typo " + filler);
+  assert.equal(capped.agent, "karpathy");
+  assert.equal(capped.truncated, true);
+  assert.equal(capped.clarificationNeeded, true);
+
+  assert.equal(classifyTask("fix typo").truncated, false);
+});
+
+test("round4 fix3: suppressed hit chains to adjacent signal tokens in same segment", () => {
+  const d = classifyTask("no need for any of the comprehensive redesign plans");
+  assert.equal(d.scores.pstack, 0); // comprehensive suppressed (dist 6), redesign chained (dist +1)
+
+  const withTypo = classifyTask("no need for any of the comprehensive redesign plans, just fix typo");
+  assert.equal(withTypo.agent, "karpathy");
+  assert.equal(withTypo.scores.pstack, 0);
+
+  // Positive control unchanged.
+  assert.equal(classifyTask("comprehensive redesign of entire system").agent, "pstack");
+});
+
+test("round4 fix4: purpose-to resets; specialist+to asymmetric first-token suppression", () => {
+  // Auditor case: redesign (first token after specialist+to) suppressed, later typo clause scores.
+  const rejected = classifyTask("don't use pstack to redesign whole system, fix typo");
+  assert.equal(rejected.agent, "karpathy");
+  assert.equal(rejected.scores.pstack, 0);
+  assert.equal(rejected.explicit, false);
+
+  // Round-3 case preserved: typo is not the first token after specialist+to -> scores.
+  const purpose = classifyTask("don't use pstack to fix typo");
+  assert.equal(purpose.agent, "karpathy");
+  assert.deepEqual(purpose.scores, { karpathy: 3, matt: 0, pstack: 0 });
+
+  // Purpose infinitive after a negated verb: redesign suppressed, typo scores.
+  const verbPurpose = classifyTask("don't redesign to fix typo");
+  assert.equal(verbPurpose.agent, "karpathy");
+  assert.equal(verbPurpose.scores.pstack, 0);
+  assert.ok(verbPurpose.scores.karpathy >= 3);
+});
+
+test("round4 fix5: 'no' negates explicit mentions, with 'no doubt' guard", () => {
+  const noNeed = classifyTask("no need to use pstack to redesign whole system, fix typo");
+  assert.equal(noNeed.explicit, false);
+  assert.equal(noNeed.agent, "karpathy");
+
+  assert.equal(classifyTask("no doubt use pstack to fix typo").explicit, true);
+  assert.equal(classifyTask("no doubt use pstack to fix typo").agent, "pstack");
+  // Comma-segmented discourse "no" still does not block a later explicit mention.
+  assert.equal(classifyTask("no, use karpathy to fix typo").explicit, true);
+});
+
+test("round4 fix6: apostrophe variants fold in negation (U+02BC, U+00B4, backtick)", () => {
+  for (const task of [
+    "don\u02BCt redesign whole system, fix typo",
+    "don\u00B4t redesign whole system, fix typo",
+    "don't redesign whole system, fix typo",
+  ]) {
+    const d = classifyTask(task);
+    assert.equal(d.agent, "karpathy", task);
+    assert.equal(d.scores.pstack, 0, task);
+  }
+  const backticked = classifyTask("don`t redesign whole system, fix typo");
+  assert.equal(backticked.agent, "karpathy");
+  assert.equal(backticked.scores.pstack, 0);
+});
+
+test("round4 fix7: hyphen/underscore-joined then is not a segment break", () => {
+  const hyphen = classifyTask("don't then-fix typo redesign whole system");
+  assert.deepEqual(hyphen.scores, { karpathy: 0, matt: 0, pstack: 0 });
+
+  const underscore = classifyTask("don't then_fix typo redesign whole system");
+  assert.deepEqual(underscore.scores, { karpathy: 0, matt: 0, pstack: 0 });
+
+  // Standalone then still breaks: redesign after it scores.
+  const standalone = classifyTask("don't fix typo then redesign whole system");
+  assert.ok(standalone.scores.pstack >= 3);
+  assert.equal(standalone.agent, "pstack");
+
+  // Underscore-joined signal words still score via the space-substituted copy.
+  assert.equal(classifyTask("fix_typo_in_readme").agent, "karpathy");
+});

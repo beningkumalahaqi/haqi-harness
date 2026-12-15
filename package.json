@@ -5,13 +5,15 @@
   "description": "Project-local Pi coding-agent orchestrator: Main routes, specialists (Pstack/Matt/Karpathy) implement behind workflow gates.",
   "type": "module",
   "bin": { "haqi": "./dist/cli.js" },
+  "files": ["dist", "skills", "agents", "workflows", ".pi", ".pi-agent/settings.json", "README.md", "AGENTS.md"],
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "postbuild": "node --input-type=commonjs -e \"try{require('node:fs').chmodSync('dist/cli.js',0o755)}catch{}\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test \"tests/*.test.js\"",
     "start": "node ./dist/cli.js"
   },
-  "engines": { "node": ">=20" },
+  "engines": { "node": ">=22.19.0" },
   "dependencies": {
     "@earendil-works/pi-coding-agent": "^1.6.0"
   },

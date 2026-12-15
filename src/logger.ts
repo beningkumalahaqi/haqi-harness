@@ -14,8 +14,10 @@ export interface LogEvent {
 /**
  * Secrets are redacted from a deep copy of the event BEFORE serialization, so
  * redaction can never corrupt the JSON line being written:
- * 1. Keys whose normalized form (format chars removed, lowercased, separators
- *    stripped) contains a sensitive token have their whole value replaced.
+ * 1. Keys matching a sensitive token (exact normalized form — letters/digits
+ *    only, so Cf chars and separators are stripped — a compound suffix, or a
+ *    camelCase/delimiter segment) have their whole value replaced. Count-like
+ *    aggregates ("tokenizerCount", "sessionCount") are preserved.
  * 2. Keys that themselves look like secrets are replaced with "[redacted-key]".
  * 3. String values have known secret shapes (SECRET_PATTERNS) and generic
  *    `password=…` / URL-query assignments replaced.
@@ -24,14 +26,30 @@ export interface LogEvent {
  *    {name, message, stack, cause} instead of {}.
  * 5. Budgets bound the walk (maxDepth, maxNodes charged per visit incl.
  *    shared-reference revisits, maxStringChars per string, 64KB binary cap);
- *    exhaustion substitutes "[truncated]" and never throws, so a shared DAG
- *    or hostile nesting cannot materialize an unbounded tree.
+ *    exhaustion substitutes "[truncated]" (and sets a top-level
+ *    "_truncated": true) and never throws, so a shared DAG or hostile
+ *    nesting cannot materialize an unbounded tree. String pattern scanning
+ *    is bounded to the first 64KB per value before the 10k output cap.
  * Limitation: redaction is per-value — a secret split across multiple fields
  * is never reassembled, so fragments may remain partially visible. Callers
  * must not split secrets across fields.
  * The optional sink still receives the original (unredacted) event.
  */
-const SENSITIVE_KEY_RE = /(password|passwd|passphrase|pwd|secret|token|credential|privatekey|apikey|authorization|cookie|session)/;
+const SENSITIVE_TOKENS = [
+  "password", "passwd", "passphrase", "pwd", "secret", "token", "credential", "credentials",
+  "privatekey", "apikey", "accesstoken", "refreshtoken", "authorization", "auth", "cookie", "session",
+] as const;
+const SENSITIVE_EXACT = new Set<string>(SENSITIVE_TOKENS);
+// pwd/passwd are exact-only (pwdAttempts is metadata, not a credential); bare
+// "auth" is exact/compound-only so "author"/"authCount" are not redacted.
+const SENSITIVE_SEGMENTS = new Set<string>(SENSITIVE_TOKENS.filter((t) => t !== "pwd" && t !== "passwd" && t !== "auth"));
+const SENSITIVE_SUFFIXES = [
+  "password", "passphrase", "secret", "token", "credential", "credentials", "privatekey", "apikey", "cookie", "session",
+] as const;
+// Multi-segment compounds: api+key, private+key, access+token, auth+key, ...
+const SENSITIVE_COMPOUNDS = new Set(["apikey", "privatekey", "accesstoken", "refreshtoken", "authkey"]);
+// "…Count"/"…Attempts" aggregates are metadata (sessionCount, tokenCount), not credentials.
+const COUNT_LIKE_SEGMENTS = new Set(["count", "total", "attempts", "attempt", "size", "length", "num", "number"]);
 const GENERIC_ASSIGN_RE = /(password|passwd|secret|token|api[-_ ]?key)["']?\s*[:=]\s*["']?[^\s&"',}\]]+/gi;
 const URL_QUERY_RE = /([?&](?:password|passwd|secret|token|api[-_]?key)=)[^&\s]+/gi;
 const SECRET_PATTERNS: RegExp[] = [
@@ -49,18 +67,49 @@ const SECRET_PATTERNS: RegExp[] = [
 ];
 
 function normalizeKey(key: string): string {
-  return key
-    .replace(/[\u200B-\u200F\u202A-\u202E\uFEFF]/g, "")
-    .toLowerCase()
-    .replace(/[-_\s]/g, "");
+  // Keep letters/numbers only: this removes every Unicode Cf char (U+200B,
+  // U+2060, U+00AD, U+061C, …) and every separator (., :, /, -, _, space, …),
+  // so "pass.word", "pass:word" and "pass⁠word" all normalize to "password".
+  return key.replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
+}
+
+function keySegments(key: string): string[] {
+  // Split the ORIGINAL key on camelCase boundaries and non-alphanumerics:
+  // "authToken" -> [auth, token], "api_key" -> [api, key], "APIKey" -> [api, key].
+  const spaced = key
+    .replace(/([\p{Ll}\p{N}])([\p{Lu}])/gu, "$1 $2")
+    .replace(/([\p{Lu}])([\p{Lu}][\p{Ll}])/gu, "$1 $2");
+  return spaced
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter((s) => s.length > 0)
+    .map((s) => s.toLowerCase());
 }
 
 function isSensitiveKey(key: string): boolean {
   const normalized = normalizeKey(key);
-  // Bare "auth" only as an exact key (or "authkey…"): a substring check would
-  // false-positive on "author". "authtoken" is already covered by "token".
-  return SENSITIVE_KEY_RE.test(normalized) || normalized === "auth" || normalized.startsWith("authkey");
+  if (normalized.length === 0) return false;
+  // Exact token (covers pwd/passwd and separator/Cf-obfuscated spellings),
+  // and "authkey…" prefixes.
+  if (SENSITIVE_EXACT.has(normalized) || normalized.startsWith("authkey")) return true;
+  // Compound suffixes: "authToken"/"userToken" end in "token", "myApiKey" in "apikey".
+  if (SENSITIVE_SUFFIXES.some((t) => normalized.endsWith(t))) return true;
+  const segments = keySegments(key);
+  // Trailing count-like segment => aggregate metadata, not a credential value.
+  if (segments.length > 1 && COUNT_LIKE_SEGMENTS.has(segments[segments.length - 1] as string)) return false;
+  // Any segment is a sensitive token ("tokenizer" != "token", "secretary" != "secret").
+  if (segments.some((s) => SENSITIVE_SEGMENTS.has(s))) return true;
+  // Consecutive segments joining to a known compound ("api"+"key", "private"+"key").
+  for (let i = 0; i < segments.length; i++) {
+    let joined = "";
+    for (let j = i; j < segments.length && j < i + 3; j++) {
+      joined += segments[j];
+      if (j > i && SENSITIVE_COMPOUNDS.has(joined)) return true;
+    }
+  }
+  return false;
 }
+
+const UNTERMINATED_PRIVATE_KEY_RE = /-----BEGIN[^-]*PRIVATE KEY-----[\s\S]*$/g;
 
 function redactString(value: string): string {
   let out = value.replace(GENERIC_ASSIGN_RE, "$1=[redacted]");
@@ -69,16 +118,21 @@ function redactString(value: string): string {
     re.lastIndex = 0;
     out = out.replace(re, "[redacted]");
   }
+  // Unterminated (or scan-window-truncated) PEM block: drop from BEGIN to end
+  // of the scanned text so key material can never survive the 10k output cap.
+  out = out.replace(UNTERMINATED_PRIVATE_KEY_RE, "[redacted]");
   return out;
 }
 
 const MAX_DEPTH = 12;
 const MAX_NODES = 2000;
 const MAX_STRING_CHARS = 10000;
+const MAX_SCAN_CHARS = 64 * 1024;
 const MAX_BINARY_BYTES = 64 * 1024;
 
 interface RedactBudget {
   remaining: number;
+  truncated: boolean;
 }
 
 function truncateString(out: string): string {
@@ -90,7 +144,10 @@ function truncateString(out: string): string {
 }
 
 function redactStringBounded(value: string): string {
-  return truncateString(redactString(value));
+  // Scan at most the first 64KB, then cap output at 10k chars. Patterns past
+  // the scan window can never reach the output (it is truncated to 10k), and
+  // pattern starts inside the window are consumed by redactString.
+  return truncateString(redactString(value.slice(0, MAX_SCAN_CHARS)));
 }
 
 function redactKeyName(key: string): string {
@@ -124,7 +181,10 @@ function redactValue(value: unknown, seen: Set<object>, depth: number, budget: R
   // Every visit is charged, including shared-reference revisits (seen is
   // path-scoped, so a DAG re-walks shared subtrees and drains the budget).
   // Exhaustion returns a placeholder without recursing, bounding total work.
-  if (budget.remaining <= 0 || depth > MAX_DEPTH) return "[truncated]";
+  if (budget.remaining <= 0 || depth > MAX_DEPTH) {
+    budget.truncated = true;
+    return "[truncated]";
+  }
   budget.remaining--;
   if (typeof value === "string") return redactStringBounded(value);
   if (typeof value === "bigint") return truncateString(value.toString());
@@ -242,7 +302,10 @@ export class HarnessLogger {
       const rawId = String(safeFields.workflowId ?? "harness");
       let line: string;
       try {
-        line = JSON.stringify(redactValue(built, new Set(), 0, { remaining: MAX_NODES }));
+        const budget: RedactBudget = { remaining: MAX_NODES, truncated: false };
+        const redacted = redactValue(built, new Set(), 0, budget) as Record<string, unknown>;
+        if (budget.truncated) redacted["_truncated"] = true;
+        line = JSON.stringify(redacted);
       } catch {
         // Still leave a parseable audit line behind.
         line = JSON.stringify({ ts: new Date().toISOString(), event: "log_error" });

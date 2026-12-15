@@ -9,6 +9,10 @@ resource isolation, and workflow enforcement only.
 
 ## Quick start
 
+Requires Node >=22.19.0 (the Pi SDK floor; `.nvmrc` selects Node 22 via `nvm use`). `.npmrc` sets
+`engine-strict=true`, so installs fail hard on older Node instead of warning. After `npm run build`,
+`dist/cli.js` is executable (postbuild chmod), so `./dist/cli.js …` works directly — `node dist/cli.js …` also works.
+
 ```bash
 cd haqi-harness
 npm install
@@ -27,7 +31,7 @@ node dist/cli.js pr --yes                                              # explici
 ```
 
 Offline deterministic smoke (no model call): add `--mock` (or `HAQI_MOCK=1` / `HAQI_RUNTIME=mock`) to `run`/`plan`.
-Optional shortcut: `alias haqi='node /path/to/haqi-harness/dist/cli.js'` in your own shell session.
+Optional shortcut: `npm link` puts `haqi` on PATH (or `alias haqi='/path/to/haqi-harness/dist/cli.js'` in your own shell session).
 
 ## Isolation strategy (verified against docs.pi.dev + Pi SDK 1.10.x / PATH pi 1.6.0)
 

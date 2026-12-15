@@ -1,4 +1,4 @@
-import { mkdirSync, realpathSync, statSync } from "node:fs";
+import { mkdirSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
@@ -234,17 +234,31 @@ const FORBIDDEN_PAIRS = new Set([
   "twine upload",
 ]);
 const FORBIDDEN_TRIPLES = new Set(["gh pr create", "yarn npm publish"]);
-/** Flag tokens that consume the following token as their value. */
+/** Flag tokens that consume the following token as their value (union across git/gh/npm/docker/cargo/twine/pnpm/yarn). */
 const PUBLISH_VALUE_FLAGS = new Set([
   "-c",
   "-C",
+  "-R",
+  "-H",
+  "--repo",
+  "--host",
+  "--config",
+  "--context",
+  "--loglevel",
+  "--log-level",
+  "--registry",
+  "--access",
+  "--tag",
+  "--otp",
+  "--manifest-path",
+  "--color",
   "--git-dir",
   "--work-tree",
   "--namespace",
-  "--config",
   "--exec-path",
   "--super-prefix",
 ]);
+const PUBLISH_COLOR_VALUES = new Set(["always", "auto", "never", "ansi", "html"]);
 /** Hard bound on tokens examined per segment by the publish scan. */
 const MAX_PUBLISH_SCAN_TOKENS = 2000;
 const DECODE_PIPE_SHELLS = new Set(["sh", "bash", "python", "python3", "node"]);
@@ -265,10 +279,12 @@ function stageVerb(tokens: string[]): string | undefined {
 
 /**
  * Scan one segment's tokens for a never-allowed operation. Linear walk:
- * skip leading env assignments and sudo/env wrappers, drop flag tokens
- * (consuming the next token too for known value-flags like `-c`), then
- * check consecutive cleaned token pairs/triples. Returns the matched
- * operation text, or null. Bounded to MAX_PUBLISH_SCAN_TOKENS.
+ * skip leading env assignments and sudo/env/command/exec wrappers, drop flag
+ * tokens (consuming the next token too for known value-flags like `-c` or
+ * `--repo`), so intervening flag+value pairs between verb and subcommand
+ * (e.g. `gh --repo o/r pr create`, `npm --loglevel error publish`) do not
+ * split the pair/triple. Then check consecutive cleaned token pairs/triples.
+ * Returns the matched operation text, or null. Bounded to MAX_PUBLISH_SCAN_TOKENS.
  */
 function forbiddenPublishMatch(tokens: string[]): string | null {
   const cleaned: string[] = [];
@@ -286,7 +302,16 @@ function forbiddenPublishMatch(tokens: string[]): string | null {
   for (; i < limit; i++) {
     const t = tokens[i]!;
     if (t.startsWith("-")) {
-      if (PUBLISH_VALUE_FLAGS.has(t)) i++;
+      // `--flag=value` carries its value; `--color` only consumes a following
+      // color word (its value is otherwise optional, e.g. `git --color push`).
+      if (!t.includes("=") && PUBLISH_VALUE_FLAGS.has(t)) {
+        if (t === "--color") {
+          const next = tokens[i + 1]?.toLowerCase();
+          if (next !== undefined && PUBLISH_COLOR_VALUES.has(next)) i++;
+        } else {
+          i++;
+        }
+      }
       continue;
     }
     cleaned.push(t.replace(/.*\//, "").toLowerCase());
@@ -311,41 +336,206 @@ function decodePipeShellDenial(joined: string): boolean {
 const INTERPRETER_VERBS = new Set(["python", "python3", "perl", "ruby", "node"]);
 const INTERPRETER_SECRET_SUBSTRINGS = [".env", "auth", ".pi-agent", "credential"];
 
-/**
- * Produce the text the scan sees: a "joined" command where shell word
- * splitting tricks are undone — backslash-newline and backslash escapes
- * removed, quote characters adjacent to word/path characters deleted
- * (`cat .''env` -> `cat .env`, `".pi-""agent"` -> `.pi-agent`), `$IFS`
- * blanked, and `$VAR`/`${VAR}`/`${VAR:-def}`/`${VAR-def}` expanded for the
- * vars that commonly prefix secret paths. This is scan-only normalization;
- * the original command is what executes if it passes.
- */
-function joinCommandForScan(command: string): string {
+/** Remove heredoc bodies (`<<EOF … EOF` lines) so data text is not scanned as commands. */
+function stripHeredocBodies(command: string): string {
+  const lines = command.split("\n");
+  const out: string[] = [];
+  let delimiter: string | null = null;
+  for (const line of lines) {
+    if (delimiter !== null) {
+      if (line.trim() === delimiter) delimiter = null;
+      continue;
+    }
+    out.push(line);
+    const m = line.match(/<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?/);
+    if (m) delimiter = m[1]!;
+  }
+  return out.join("\n");
+}
+
+const DYNAMIC_EXPANSION_MESSAGE =
+  "Access denied: dynamic shell expansion not allowed in guarded bash. Command substitution, backticks, indirect and param-transform expansions are never allowed here.";
+/** Fail-closed on constructs the scanner cannot faithfully simulate. */
+function dynamicExpansionDenial(text: string): string | null {
+  if (/(?<!\\)\$\(/.test(text)) return DYNAMIC_EXPANSION_MESSAGE;
+  if (/(?<!\\)`/.test(text)) return DYNAMIC_EXPANSION_MESSAGE;
+  if (/\$\{!/.test(text)) return DYNAMIC_EXPANSION_MESSAGE;
+  if (/\$\{#/.test(text)) return DYNAMIC_EXPANSION_MESSAGE;
+  if (/\$\{[A-Za-z_][A-Za-z0-9_]*[@#%/]/.test(text)) return DYNAMIC_EXPANSION_MESSAGE;
+  return null;
+}
+
+/** Flatten escapes/`$IFS` so word-splitting tricks are undone for the scan. */
+function flattenEscapes(command: string): string {
+  return command.replace(/\\\r?\n/g, "").replace(/\\(.)/g, "$1").replace(/\$\{?IFS\}?/gi, " ");
+}
+
+/** Delete quote chars adjacent to word/path chars (`cat .''env` -> `cat .env`, `".pi-""agent"` -> `.pi-agent`). */
+function quoteJoinText(text: string): string {
   const adjacentClass = /[A-Za-z0-9_?$*.\-/]/;
   let unquoted = "";
-  const flat = command.replace(/\\\r?\n/g, "").replace(/\\(.)/g, "$1").replace(/\$\{?IFS\}?/gi, " ");
-  for (let i = 0; i < flat.length; i++) {
-    const ch = flat[i]!;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
     if (
       (ch === "'" || ch === '"') &&
-      ((i > 0 && adjacentClass.test(flat[i - 1]!)) || (i + 1 < flat.length && adjacentClass.test(flat[i + 1]!)))
+      ((i > 0 && adjacentClass.test(text[i - 1]!)) || (i + 1 < text.length && adjacentClass.test(text[i + 1]!)))
     ) {
       continue;
     }
     unquoted += ch;
   }
-  const scanEnv: Record<string, string> = {
-    HOME: homedir(),
-    PI_CODING_AGENT_DIR: PATHS.agentDir,
-  };
-  if (process.env.HAQI_HOME) scanEnv.HAQI_HOME = expandHome(process.env.HAQI_HOME.trim());
-  const lookup = (name: string): string | undefined => scanEnv[name];
-  let expanded = unquoted.replace(
-    /\$\{(HOME|PI_CODING_AGENT_DIR|HAQI_HOME)((?::-|-)([^}]*))?\}/g,
-    (m, name: string, _op: string | undefined, def: string | undefined) => lookup(name) ?? def ?? m,
+  return unquoted;
+}
+
+/** Remove double/single-quoted spans (payload removal for publish-scan FP reduction). */
+function stripQuotedSpans(text: string): string {
+  return text.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, " ");
+}
+
+/**
+ * Simulated child env for expansion: the scrubbed allowlist values the bash
+ * child will actually have (from this process's env), plus a SCAN-ONLY seed
+ * `PI_CODING_AGENT_DIR=PATHS.agentDir` so explicit references to it expand
+ * fail-closed to the agent dir even though it is never handed to the child.
+ * `HAQI_HOME` is deliberately absent (scrubbed from the child).
+ */
+function initialSimEnv(cwd: string): Map<string, string> {
+  const env = new Map<string, string>();
+  for (const k of ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "SHELL", "TMPDIR"]) {
+    const v = process.env[k];
+    if (v !== undefined) env.set(k, v);
+  }
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined && k.startsWith("PI_") && k !== "PI_CODING_AGENT_DIR") env.set(k, v);
+  }
+  if (!env.has("HOME")) env.set("HOME", homedir());
+  env.set("PWD", cwd);
+  env.delete("HAQI_HOME");
+  env.set("PI_CODING_AGENT_DIR", PATHS.agentDir); // scan-only seed, never spawned (see guardBash)
+  return env;
+}
+
+/**
+ * Expand `$VAR`/`${VAR}`/`${VAR:-def}`/`${VAR-def}`/`${VAR:+alt}`/`${VAR+alt}`
+ * against the simulated env with real bash semantics (`:-`/` :+` treat empty
+ * as unset; `-`/`+` only test unset). Unset vars expand to empty, as in the
+ * child. `def`/`alt` are expanded recursively (bounded depth).
+ */
+function expandVars(text: string, env: Map<string, string>, depth = 0): string {
+  if (depth > 10) return text;
+  const expanded = text.replace(
+    /\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:-|-|:\+|\+)([^}]*))?\}/g,
+    (_m, name: string, op: string | undefined, def: string | undefined) => {
+      const val = env.get(name);
+      if (op === ":-") return val !== undefined && val !== "" ? val : expandVars(def ?? "", env, depth + 1);
+      if (op === "-") return val !== undefined ? val : expandVars(def ?? "", env, depth + 1);
+      if (op === ":+") return val !== undefined && val !== "" ? expandVars(def ?? "", env, depth + 1) : "";
+      if (op === "+") return val !== undefined ? expandVars(def ?? "", env, depth + 1) : "";
+      return val ?? "";
+    },
   );
-  expanded = expanded.replace(/\$(HOME|PI_CODING_AGENT_DIR|HAQI_HOME)\b/g, (m, name: string) => lookup(name) ?? m);
-  return expanded;
+  return expanded.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_m, name: string) => env.get(name) ?? "");
+}
+
+/** Apply leading `VAR=value` assignments (and `export VAR=value`) of a segment to the simulated env for later segments. */
+function applySegmentAssignments(segment: string, env: Map<string, string>): void {
+  const toks = segment.trim().split(/\s+/).filter(Boolean);
+  let i = 0;
+  if (toks[0] === "export") i = 1;
+  for (; i < toks.length; i++) {
+    const m = toks[i]!.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
+    if (!m) break;
+    env.set(m[1]!, m[2]!);
+  }
+}
+
+function isEnvExamplePath(p: string): boolean {
+  const segments = p.split(/[\\/]+/).filter((s) => s !== "" && s !== ".");
+  return segments.length === 1 && segments[0] === ".env.example";
+}
+
+/** One-level brace expansion (`ld/{auth,models}.json` -> variants), bounded. */
+function expandBraces(token: string): string[] {
+  const start = token.indexOf("{");
+  if (start === -1) return [token];
+  const end = token.indexOf("}", start);
+  if (end === -1) return [token];
+  const inside = token.slice(start + 1, end);
+  if (!inside.includes(",")) return [token];
+  const out: string[] = [];
+  for (const part of inside.split(",")) {
+    out.push(...expandBraces(token.slice(0, start) + part + token.slice(end + 1)));
+    if (out.length >= 64) break;
+  }
+  return out.slice(0, 64);
+}
+
+function globSegmentRegExp(seg: string): RegExp {
+  let src = "^";
+  for (let i = 0; i < seg.length; i++) {
+    const c = seg[i]!;
+    if (c === "*") src += "[^/]*";
+    else if (c === "?") src += "[^/]";
+    else if (c === "[") {
+      const close = seg.indexOf("]", i + 1);
+      if (close === -1) src += "\\[";
+      else {
+        let inner = seg.slice(i + 1, close);
+        if (inner.startsWith("!")) inner = "^" + inner.slice(1);
+        src += "[" + inner.replace(/\\/g, "\\\\") + "]";
+        i = close;
+      }
+    } else {
+      src += c.replace(/[.+^${}()|\\]/g, "\\$&");
+    }
+  }
+  return new RegExp(src + "$");
+}
+
+function globSegmentMatches(seg: string, name: string): boolean {
+  // Bash pathname rule: a leading dot must be matched explicitly.
+  if (name.startsWith(".") && !seg.startsWith(".")) return false;
+  return globSegmentRegExp(seg).test(name);
+}
+
+/**
+ * Expand an absolute glob pattern against the filesystem, segment-wise.
+ * Bounded: max 4 glob levels, max 5000 entries examined. Returned paths are
+ * lexical joins (symlink components intact) for canonical checking by caller.
+ */
+function expandGlobMatches(patternAbs: string): string[] {
+  const segments = patternAbs.split(sep).filter((s) => s !== "");
+  let currents: string[] = [sep];
+  let examined = 0;
+  let globDepth = 0;
+  for (const seg of segments) {
+    const isGlob = /[*?[]/.test(seg);
+    if (isGlob) {
+      globDepth++;
+      if (globDepth > 4) break;
+    }
+    const next: string[] = [];
+    for (const cur of currents) {
+      if (!isGlob) {
+        next.push(join(cur, seg));
+        continue;
+      }
+      let entries: string[];
+      try {
+        entries = readdirSync(cur);
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        examined++;
+        if (examined > 5000) return next;
+        if (globSegmentMatches(seg, entry)) next.push(join(cur, entry));
+      }
+    }
+    currents = next;
+    if (currents.length === 0) break;
+  }
+  return currents;
 }
 
 /** Glob segment that can only match `.pi-agent` (e.g. a `.pi-age*` segment before a `.json` file). */
@@ -368,25 +558,34 @@ function isSecretGlobPath(clean: string): boolean {
  * Residual (accepted): arbitrary interpreters/decoders can still construct
  * secret paths dynamically (chr()/string building, `python -c` file reads,
  * `openssl … | sh`, variables built by concatenation, inline aliases, …).
- * The scan closes the direct forms — quote-concat, parameter expansion,
- * globs, dynamic command words, decode-pipe-shell, inline-code secret
+ * The scan closes the direct forms — quote-concat, simulated-env parameter
+ * expansion, filesystem glob/brace expansion with canonical (symlink-aware)
+ * path checks, dynamic command words, decode-pipe-shell, inline-code secret
  * references — but cannot close the class. Remaining layers are the env
  * scrub in guardBash's spawnHook (no credentials reach the child) and the
  * prompt rules. A real fix requires OS-level sandboxing of bash.
  */
 function bashCommandDenial(command: string, cwd: string): string | null {
-  const joined = joinCommandForScan(command);
-  if (decodePipeShellDenial(joined)) {
+  // Heredoc bodies are data, not commands: strip before all scans.
+  const noHeredoc = stripHeredocBodies(command);
+  const dynamic = dynamicExpansionDenial(noHeredoc);
+  if (dynamic) return dynamic;
+  const flat = flattenEscapes(noHeredoc);
+  if (decodePipeShellDenial(quoteJoinText(flat))) {
     return `Access denied: bash command pipes decoded output into a shell/interpreter. Decoding into sh/bash/python/node is never allowed here.`;
   }
+  const agentCanon = canonicalPath(PATHS.agentDir);
+  const simEnv = initialSimEnv(cwd);
+  const secretToken = (shown: string): string =>
+    `Access denied: bash command references secret-looking path "${shown}". Credential/secret files are never exposed to the agent.`;
   // Scan per command segment so the echo/printf exemption below applies to
   // the segment that actually echoes, not a chained earlier command.
-  for (const segment of joined.split(/&&|\|\||[;|]/)) {
+  // Segments split on ; && || | and newlines; simulated env evolves across
+  // segments via leading assignments / `export` (see applySegmentAssignments).
+  for (const rawSegment of flat.split(/&&|\|\||[;|\n]/)) {
+    const envBefore = new Map(simEnv);
+    const segment = expandVars(quoteJoinText(rawSegment), simEnv);
     const tokens = tokenizeSegment(segment);
-    const forbidden = forbiddenPublishMatch(tokens);
-    if (forbidden) {
-      return `Access denied: bash command matches a never-allowed operation ("${forbidden}"). This harness never pushes, publishes, or creates PRs/releases — stop after reporting for manual review.`;
-    }
     const meaningful = tokens.filter((t) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(t));
     let commandWord = meaningful[0]?.replace(/^\(+/, "");
     if (commandWord && /^(sudo|env)$/.test(commandWord.replace(/.*\//, "")) && meaningful.length > 1) {
@@ -396,17 +595,52 @@ function bashCommandDenial(command: string, cwd: string): string | null {
     if (commandWord?.startsWith("$")) {
       return `Access denied: bash command uses a dynamic command word ("${commandWord}"). Run the command by its literal name.`;
     }
+    // `ps` with environment flags leaks the parent process env (scrub bypass).
+    if (verb === "ps") {
+      const idx = tokens.findIndex((t) => t.replace(/.*\//, "") === "ps");
+      const envFlagged = tokens.slice(idx + 1).some((t) => /^-?\w*e\w*$/i.test(t) || t === "eww");
+      if (envFlagged) {
+        return `Access denied: bash command uses ps with environment flags, which exposes the parent process environment.`;
+      }
+    }
+    // Publish scan: for echo/printf and `commit -m` segments, quoted payloads
+    // are data, not operations — strip quoted spans before the publish scan
+    // (secret scan below still sees the full joined segment).
+    const isCommitMessage = tokens.includes("commit") && tokens.some((t) => t === "-m" || t.startsWith("-m"));
+    const publishSegment =
+      verb === "echo" || verb === "printf" || isCommitMessage
+        ? expandVars(quoteJoinText(stripQuotedSpans(rawSegment)), envBefore)
+        : segment;
+    const forbidden = forbiddenPublishMatch(tokenizeSegment(publishSegment));
+    if (forbidden) {
+      return `Access denied: bash command matches a never-allowed operation ("${forbidden}"). This harness never pushes, publishes, or creates PRs/releases — stop after reporting for manual review.`;
+    }
     // Inline interpreter code referencing secret-ish strings (post-join).
+    // Generic `process.env`/`os.environ` references are stripped first so
+    // diagnostics like console.log(process.env.HOME) pass; real secret path
+    // fragments (/.pi-agent, auth) still deny.
     if (verb && INTERPRETER_VERBS.has(verb) && tokens.some((t) => t === "-c" || t === "-e")) {
-      const lower = segment.toLowerCase();
+      const lower = segment
+        .toLowerCase()
+        .replaceAll("process.env", "")
+        .replaceAll("os.environ", "");
       if (INTERPRETER_SECRET_SUBSTRINGS.some((s) => lower.includes(s))) {
         return `Access denied: bash inline interpreter code references a secret-looking path. Credential/secret files are never exposed to the agent.`;
       }
     }
     for (const token of tokens) {
       // Normalize VAR=value and --flag=value tokens to their value part.
-      const clean = token.replace(/[,]+$/, "").replace(/^[A-Za-z_][A-Za-z0-9_]*=/, "").replace(/^--?[A-Za-z0-9_-]*=/, "");
+      // Generic interpreter env access (`process.env.X`, `os.environ[...]`) is
+      // not itself a secret path — strip it so its `.env` substring cannot
+      // trip the path checks (real secret fragments after it still deny).
+      const clean = token
+        .replace(/[,]+$/, "")
+        .replace(/^[A-Za-z_][A-Za-z0-9_]*=/, "")
+        .replace(/^--?[A-Za-z0-9_-]*=/, "")
+        .replaceAll("process.env", "")
+        .replaceAll("os.environ", "");
       if (!clean || clean.startsWith("-")) continue;
+      if (isEnvExamplePath(clean)) continue;
       // Merely echoing the expanded $HOME/$PI_CODING_AGENT_DIR value itself
       // (no subpath) is not a secret read; subpaths/auth.json still deny.
       if (
@@ -415,18 +649,43 @@ function bashCommandDenial(command: string, cwd: string): string | null {
       ) {
         continue;
       }
-      if (isSecretLookingPath(clean) || clean.includes(".pi-agent") || isSecretGlobPath(clean)) {
-        return `Access denied: bash command references secret-looking path "${clean}". Credential/secret files are never exposed to the agent.`;
+      // /proc paths (self/parent environ etc.) are never legitimate here.
+      if (clean.includes("/") && clean.split(/[\\/]+/).includes("proc")) {
+        return `Access denied: bash command references a /proc path ("${clean}"), which can expose process environments.`;
       }
-      const resolved = resolveToolPath(clean, cwd);
-      if (isSecretLookingPath(resolved)) {
-        return `Access denied: bash command references secret-looking path "${clean}". Credential/secret files are never exposed to the agent.`;
-      }
-      const hard = hardlinkDenial(resolved, false);
-      if (hard) {
-        return `Access denied: bash command references "${clean}", which is hardlinked to an isolated credential file.`;
+      for (const variant of expandBraces(clean)) {
+        if (isEnvExamplePath(variant)) continue;
+        if (isSecretLookingPath(variant) || variant.includes(".pi-agent") || isSecretGlobPath(variant)) {
+          return secretToken(variant);
+        }
+        const resolved = resolveToolPath(variant, cwd);
+        if (isSecretLookingPath(resolved)) return secretToken(variant);
+        // Canonical check: resolves symlinks in the nearest existing ancestor,
+        // catching symlink chains into the agent dir and ../ escapes.
+        const canon = canonicalPath(resolved);
+        if (isInside(canon, agentCanon)) return secretToken(variant);
+        if (isSecretLookingPath(canon)) return secretToken(variant);
+        const hard = hardlinkDenial(resolved, false);
+        if (hard) {
+          return `Access denied: bash command references "${variant}", which is hardlinked to an isolated credential file.`;
+        }
+        // Filesystem glob expansion: every matched path gets the same checks.
+        if (/[*?[]/.test(variant)) {
+          for (const match of expandGlobMatches(resolved)) {
+            const mCanon = canonicalPath(match);
+            if (isInside(mCanon, agentCanon)) return secretToken(variant);
+            if (basename(mCanon).toLowerCase() === ".env.example") continue;
+            if (isSecretLookingPath(mCanon)) return secretToken(variant);
+            const mHard = hardlinkDenial(match, false);
+            if (mHard) {
+              return `Access denied: bash command references "${variant}", which is hardlinked to an isolated credential file.`;
+            }
+          }
+        }
       }
     }
+    // Leading assignments / export in this segment affect later segments.
+    applySegmentAssignments(segment, simEnv);
   }
   return null;
 }
@@ -569,19 +828,22 @@ function guardWrite(targetCwd: string) {
 function guardBash(targetCwd: string) {
   const base = createBashToolDefinition(targetCwd, {
     // Pin cwd/env regardless of session ctx: bash always runs in the
-    // target project with the isolated agent dir. Child env is an
-    // ALLOWLIST only — provider keys (*_API_KEY, HAQI_*, AWS_*, GH_TOKEN,
-    // GITHUB_TOKEN, …) must never reach the shell, where `env`/`printenv`
-    // or any interpreter could exfiltrate them into tool output. The SDK
-    // injects PI_SESSION_*/PI_PROVIDER/etc. into spawnCtx.env BEFORE this
-    // hook runs, so preserve any PI_* keys already present.
+    // target project. Child env is an ALLOWLIST only — provider keys
+    // (*_API_KEY, HAQI_*, AWS_*, GH_TOKEN, GITHUB_TOKEN, …) must never
+    // reach the shell, where `env`/`printenv` or any interpreter could
+    // exfiltrate them into tool output. The SDK injects
+    // PI_SESSION_*/PI_PROVIDER/etc. into spawnCtx.env BEFORE this hook
+    // runs, so preserve any PI_* keys already present — EXCEPT
+    // PI_CODING_AGENT_DIR, which is a direct pointer at the isolated
+    // credential store and must never reach the child (the scanner seeds
+    // it scan-only for fail-closed expansion; see initialSimEnv).
     spawnHook: (spawnCtx) => {
       const allowed = new Set(["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "SHELL", "TMPDIR"]);
       const env: Record<string, string> = {};
       for (const [k, v] of Object.entries(spawnCtx.env)) {
-        if (v !== undefined && (allowed.has(k) || k.startsWith("PI_"))) env[k] = v;
+        if (v !== undefined && k !== "PI_CODING_AGENT_DIR" && (allowed.has(k) || k.startsWith("PI_"))) env[k] = v;
       }
-      env.PI_CODING_AGENT_DIR = PATHS.agentDir;
+      delete env.PI_CODING_AGENT_DIR;
       return { ...spawnCtx, cwd: targetCwd, env };
     },
   });

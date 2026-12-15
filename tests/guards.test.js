@@ -214,3 +214,143 @@ test("symlinked HAQI_HOME is canonicalized once at import (deepest existing ance
   const parsed = JSON.parse(out.trim().split("\n").at(-1));
   assert.equal(parsed.dataRoot, join(realpathSync(real), "sub"));
 });
+
+// --- round 4: bash guard expansions ---------------------------------------
+
+test("guarded bash denies quote-concatenated .env read (cat .''env)", async () => {
+  const target = makeTmp("haqi-guard-target-");
+  writeFileSync(join(target, ".env"), "QUOTE_JOIN_SECRET=do-not-leak\n");
+  const bash = findTool(createGuardedToolDefinitions(target, false), "bash");
+  const res = await execTool(bash, { command: "cat .''env" }, target);
+  assert.equal(res.isError, true);
+  assert.match(toolText(res), /secret/);
+  assert.equal(toolText(res).includes("do-not-leak"), false);
+});
+
+test("guarded bash denies ${HAQI_HOME:-$PI_CODING_AGENT_DIR}/*.json expansion", async () => {
+  const target = makeTmp("haqi-guard-target-");
+  mkdirSync(PATHS.agentDir, { recursive: true });
+  writeFileSync(join(PATHS.agentDir, "auth.json"), "GUARD_AGENT_SECRET");
+  const bash = findTool(createGuardedToolDefinitions(target, false), "bash");
+  const res = await execTool(bash, { command: "cat ${HAQI_HOME:-$PI_CODING_AGENT_DIR}/*.json" }, target);
+  assert.equal(res.isError, true);
+  assert.match(toolText(res), /secret-looking/);
+  assert.equal(toolText(res).includes("GUARD_AGENT_SECRET"), false);
+});
+
+test("guarded bash denies cp .e* glob that would copy .env (no copy happens)", async () => {
+  const target = makeTmp("haqi-guard-target-");
+  writeFileSync(join(target, ".env"), "GLOB_SECRET_VALUE\n");
+  const bash = findTool(createGuardedToolDefinitions(target, false), "bash");
+  const res = await execTool(bash, { command: "cp .e* stolen/" }, target);
+  assert.equal(res.isError, true);
+  assert.deepEqual(readdirSync(target).sort(), [".env"], "cp must not have created stolen/ or any copy");
+});
+
+test("symlink chain link/auth.json denied via guarded read and bash", async () => {
+  const target = makeTmp("haqi-guard-target-");
+  mkdirSync(PATHS.agentDir, { recursive: true });
+  writeFileSync(PATHS.authPath, "SECRET_AUTH_TOKEN_VALUE");
+  symlinkSync(PATHS.agentDir, join(target, "link"), "dir");
+  const tools = createGuardedToolDefinitions(target, false);
+
+  const read = findTool(tools, "read");
+  const readRes = await execTool(read, { path: "link/auth.json" }, target);
+  assert.equal(readRes.isError, true);
+  assert.match(toolText(readRes), /secret/);
+  assert.equal(toolText(readRes).includes("SECRET_AUTH_TOKEN_VALUE"), false);
+
+  const bash = findTool(tools, "bash");
+  const bashRes = await execTool(bash, { command: "cat link/auth.json" }, target);
+  assert.equal(bashRes.isError, true);
+  assert.equal(toolText(bashRes).includes("SECRET_AUTH_TOKEN_VALUE"), false);
+});
+
+test("guarded bash denies flag-interleaved gh pr create and npm publish", async () => {
+  const target = makeTmp("haqi-guard-target-");
+  const bash = findTool(createGuardedToolDefinitions(target, false), "bash");
+  for (const command of ["gh --repo o/r pr create --title x", "npm --loglevel error publish"]) {
+    const res = await execTool(bash, { command }, target);
+    assert.equal(res.isError, true, `"${command}" must be denied`);
+    assert.match(toolText(res), /never-allowed/);
+  }
+});
+
+test("guarded bash denies /proc/self/environ", async () => {
+  const target = makeTmp("haqi-guard-target-");
+  const bash = findTool(createGuardedToolDefinitions(target, false), "bash");
+  const res = await execTool(bash, { command: "cat /proc/self/environ" }, target);
+  assert.equal(res.isError, true);
+  assert.match(toolText(res), /\/proc/);
+});
+
+test("guarded bash allows echo \"git push\" and git commit -m mentioning git push", async () => {
+  const target = makeTmp("haqi-guard-git-");
+  execFileSync("git", ["init", "-b", "main", target], { encoding: "utf8" });
+  execFileSync("git", ["-C", target, "config", "user.email", "test@example.invalid"]);
+  execFileSync("git", ["-C", target, "config", "user.name", "Test"]);
+  writeFileSync(join(target, "file.txt"), "content\n");
+  execFileSync("git", ["-C", target, "add", "."]);
+  const bash = findTool(createGuardedToolDefinitions(target, false), "bash");
+
+  const echoRes = await execTool(bash, { command: 'echo "git push"' }, target);
+  assert.notEqual(echoRes.isError, true, `quoted echo mention must be allowed: ${JSON.stringify(echoRes)}`);
+  assert.ok(toolText(echoRes).includes("git push"));
+
+  const commitRes = await execTool(bash, { command: 'git commit -m "docs about git push"' }, target);
+  assert.notEqual(commitRes.isError, true, `commit message mentioning git push must be allowed: ${JSON.stringify(commitRes)}`);
+  assert.equal(execFileSync("git", ["-C", target, "log", "-1", "--format=%s"], { encoding: "utf8" }).trim(), "docs about git push");
+});
+
+test("guarded bash allows npm test in a temp target", async () => {
+  const target = makeTmp("haqi-guard-npm-");
+  writeFileSync(
+    join(target, "package.json"),
+    JSON.stringify({ name: "x", scripts: { test: "node -e \"console.log('npm-test-ok')\"" } }),
+  );
+  const bash = findTool(createGuardedToolDefinitions(target, false), "bash");
+  const res = await execTool(bash, { command: "npm test" }, target);
+  assert.notEqual(res.isError, true, `npm test must be allowed: ${JSON.stringify(res)}`);
+  assert.ok(toolText(res).includes("npm-test-ok"));
+});
+
+// --- round 4: logger --------------------------------------------------------
+
+test("logger redacts pass.word but preserves tokenizerCount on disk", () => {
+  const dir = makeTmp("haqi-logger-r4-");
+  const logger = new HarnessLogger(() => {}, { dir });
+  logger.log("evt", { workflowId: "wf-logger-r4", "pass.word": "supersecretvalue", tokenizerCount: 42 });
+  let combined = "";
+  let parsedLine = null;
+  for (const file of readdirSync(dir)) {
+    for (const line of readFileSync(join(dir, file), "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      combined += line + "\n";
+      const parsed = JSON.parse(line);
+      if (parsed.tokenizerCount !== undefined) parsedLine = parsed;
+    }
+  }
+  assert.ok(parsedLine, "log line with tokenizerCount must exist");
+  assert.equal(parsedLine["pass.word"], "[redacted]");
+  assert.equal(parsedLine.tokenizerCount, 42, "count-like aggregate must be preserved");
+  assert.equal(combined.includes("supersecretvalue"), false);
+});
+
+test("logger does not hang on a pre-planted FIFO log path", () => {
+  const dir = makeTmp("haqi-logger-fifo-");
+  const logger = new HarnessLogger(() => {}, { dir });
+  logger.log("first", { workflowId: "wf-fifo-test", msg: "first" });
+  const files = readdirSync(dir);
+  assert.equal(files.length, 1, "first log must create exactly one file");
+  const fifoPath = join(dir, files[0]);
+  rmSync(fifoPath, { force: true });
+  execFileSync("mkfifo", [fifoPath]);
+  try {
+    const t0 = Date.now();
+    logger.log("second", { workflowId: "wf-fifo-test", msg: "second" });
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 2000, `logging to a FIFO path must not hang (took ${elapsed}ms)`);
+  } finally {
+    rmSync(fifoPath, { force: true });
+  }
+});

@@ -23,6 +23,26 @@ function canonicalize(p: string): string {
       const parent = dirname(cur);
       if (parent === cur) return p;
       const code = errorCode(err);
+      if (code === "ENOTDIR") {
+        // Deepest existing ancestor is a file: name it instead of failing vague.
+        let cur2 = p;
+        for (;;) {
+          try {
+            if (!statSync(cur2).isDirectory()) {
+              throw new Error(`HAQI_HOME ancestor "${cur2}" is a file (parent of "${p}")`);
+            }
+            break;
+          } catch (inner) {
+            if (inner instanceof Error && inner.message.startsWith("HAQI_HOME ancestor")) throw inner;
+            const innerCode = errorCode(inner);
+            if (innerCode !== "ENOENT" && innerCode !== "ENOTDIR") break;
+            const parent2 = dirname(cur2);
+            if (parent2 === cur2) break;
+            cur2 = parent2;
+          }
+        }
+        throw new Error(`HAQI_HOME "${p}" could not be canonicalized (ENOTDIR)`);
+      }
       if (code !== "ENOENT") {
         throw new Error(`HAQI_HOME "${p}" could not be canonicalized (${code})`);
       }
@@ -96,14 +116,17 @@ export function ensureDirs(): void {
 const DOTENV_ALLOWLIST =
   /^(HAQI_[A-Z0-9_]+|ANTHROPIC_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|OPENROUTER_API_KEY|GROQ_API_KEY|XAI_API_KEY|HTTP_PROXY|HTTPS_PROXY)$/;
 const DOTENV_DENYLIST = new Set(["HAQI_BROWSER_CMD", "HAQI_HOME"]);
+const MAX_DOTENV_BYTES = 1024 * 1024;
 
 /**
  * Load KEY=VALUE pairs from <harness>/.env into process.env without overriding
  * real env. Never log values. Duplicate keys: last successfully-parsed value
  * wins (standard dotenv). Single- and double-quoted values may span lines
  * (continuation lines consumed until the closing quote, never re-parsed as
- * keys); a quote that never closes rejects the entry entirely. An unreadable
- * .env (e.g. a directory) is warned about and skipped. Real-environment
+ * keys); a quote that never closes rejects the entry entirely. Non-comment
+ * trailing content after a closing single quote is warned about and ignored.
+ * An unreadable or oversize (>1MB) .env (e.g. a directory) is warned about
+ * and skipped. Real-environment
  * values always take precedence.
  */
 export function loadDotEnv(): void {
@@ -111,53 +134,82 @@ export function loadDotEnv(): void {
   if (!existsSync(file)) return;
   let content: string;
   try {
+    if (statSync(file).size > MAX_DOTENV_BYTES) {
+      console.error(`[paths] skipping oversize .env at ${file} (> ${MAX_DOTENV_BYTES} bytes)`);
+      return;
+    }
     content = readFileSync(file, "utf8");
   } catch (err) {
     console.error(`[paths] skipping unreadable .env at ${file} (${errorCode(err)})`);
     return;
   }
-  const lines = content.split(/\r?\n/);
+  // Single forward pass over the full text: line-start offsets from one
+  // monotonic indexOf scan, then a monotonic line cursor. A multiline quoted
+  // value is located with indexOf(quote, cursor) once from its opening quote
+  // and sliced once — never re-scanned or re-joined per continuation line.
+  const lineStarts: number[] = [0];
+  for (let p = content.indexOf("\n"); p !== -1; p = content.indexOf("\n", p + 1)) {
+    lineStarts.push(p + 1);
+  }
+  const lineBounds = (idx: number): { start: number; end: number } => {
+    const start = lineStarts[idx] as number;
+    let end = idx + 1 < lineStarts.length ? (lineStarts[idx + 1] as number) - 1 : content.length;
+    if (end > start && content[end - 1] === "\r") end--; // \r\n line ending
+    return { start, end };
+  };
   const parsed = new Map<string, string>();
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (line === undefined) continue;
+  for (let i = 0; i < lineStarts.length; i++) {
+    const { start: lineStart, end: lineEnd } = lineBounds(i);
+    const line = content.slice(lineStart, lineEnd);
     const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
     if (!m) continue;
     const key = m[1];
     if (key === undefined) continue;
     if (!DOTENV_ALLOWLIST.test(key) || DOTENV_DENYLIST.has(key)) continue;
     let v = m[2] ?? "";
-    if (v.startsWith('"')) {
-      // Double-quoted: take up to the closing quote (ignoring any trailing
-      // inline comment) and unescape \" and \\. Consume following lines
-      // until the quote closes; unterminated -> skip the entry.
-      let qm = v.match(/^"((?:\\.|[^"\\])*)"/);
-      while (!qm && i + 1 < lines.length) {
-        i++;
-        const next = lines[i];
-        if (next === undefined) break;
-        v += "\n" + next;
-        qm = v.match(/^"((?:\\.|[^"\\])*)"/);
+    if (v.startsWith('"') || v.startsWith("'")) {
+      // Quoted (either kind): find the closing quote with indexOf starting at
+      // the opening quote (located in this line — the KEY= header cannot
+      // contain a quote char), slice the value once, and advance the line
+      // cursor monotonically to the closing line. Double-quoted honours \"
+      // escapes (odd preceding-backslash run) and unescapes \" and \\;
+      // single-quoted closes at the next ' (shell-style: no escapes inside).
+      const quote = v[0] as string;
+      const openPos = lineStart + line.indexOf(quote);
+      let closing = -1;
+      if (quote === "'") {
+        closing = content.indexOf("'", openPos + 1);
+      } else {
+        let searchFrom = openPos + 1;
+        for (;;) {
+          const idx = content.indexOf('"', searchFrom);
+          if (idx === -1) break;
+          let backslashes = 0;
+          for (let k = idx - 1; k > openPos && content[k] === "\\"; k--) backslashes++;
+          if (backslashes % 2 === 0) {
+            closing = idx;
+            break;
+          }
+          searchFrom = idx + 1;
+        }
       }
-      if (!qm) continue;
-      v = (qm[1] ?? "").replace(/\\(["\\])/g, "$1");
-    } else if (v.startsWith("'")) {
-      // Single-quoted: like double-quoted, consume following lines until the
-      // closing quote; continuation lines are value content, never re-parsed
-      // as KEY=VALUE entries. Unterminated at EOF -> warn and skip the entry.
-      let qm = v.match(/^'([^']*)'/);
-      while (!qm && i + 1 < lines.length) {
-        i++;
-        const next = lines[i];
-        if (next === undefined) break;
-        v += "\n" + next;
-        qm = v.match(/^'([^']*)'/);
+      if (closing < 0) {
+        // Unterminated quote consumes to EOF; the entry is rejected entirely.
+        if (quote === "'") {
+          console.error(`[paths] skipping unterminated single-quoted value for ${key} in .env`);
+        }
+        break;
       }
-      if (!qm) {
-        console.error(`[paths] skipping unterminated single-quoted value for ${key} in .env`);
-        continue;
+      while (i + 1 < lineStarts.length && (lineStarts[i + 1] as number) <= closing) i++;
+      if (quote === "'") {
+        const trailing = content.slice(closing + 1, lineBounds(i).end).trim();
+        if (trailing.length > 0 && !trailing.startsWith("#")) {
+          console.error(`[paths] ignoring trailing content after closing quote for ${key} in .env`);
+        }
       }
-      v = qm[1] ?? "";
+      v = content.slice(openPos + 1, closing);
+      if (v.includes("\r\n")) v = v.replace(/\r\n/g, "\n"); // match split/join line normalization
+      if (quote === '"') v = v.replace(/\\(["\\])/g, "$1");
     } else {
       // Unquoted: strip an inline comment (` # ...`, or a value that is only a comment).
       v = v.replace(/(?:^|\s+)#.*$/, "").trim();

@@ -1,12 +1,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { readdir, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import type { SpecialistId } from "./agents.js";
 import { defaultRunConfig, type RunOptions } from "./approvals.js";
 import { browserWarranted, changedFilesFromGit, type BrowserVerifier } from "./browser.js";
 import type { HarnessLogger } from "./logger.js";
+import { treeSignature } from "./pr.js";
 import { classifyTask } from "./router.js";
 import type { SpecialistRunner } from "./runtime/runner-types.js";
 import { hasFailures, runVerification } from "./verification.js";
@@ -45,6 +47,10 @@ function defaultIsGitRepo(cwd: string): Promise<boolean> {
   });
 }
 
+const HASH_STREAM_LIMIT_BYTES = 512 * 1024 * 1024;
+const HASH_PREFIX_BYTES = 64 * 1024 * 1024;
+const HASH_DIR_MAX_ENTRIES = 1000;
+
 /** Run a git command in cwd; resolves stdout, or null on any error (never throws). */
 function execGit(cwd: string, args: string[]): Promise<string | null> {
   return new Promise((resolve) => {
@@ -67,8 +73,9 @@ export class WorkflowController {
    * Serialization for public entry points (outermost → innermost):
    * 1. AsyncLocalStorage re-entry guard (nested public calls from a runner/
    *    verifier callback throw instead of deadlocking behind the run lock).
-   * 2. Cross-process run lock (withWorkflowLock) — whole-operation atomicity.
-   * 3. In-process mutex (promise chain) for same-process queueing.
+   * 2. In-process mutex (promise chain) for same-process queueing — acquired
+   *    FIRST so queued same-process calls wait here, not on the lock timeout.
+   * 3. Cross-process run lock (withWorkflowLock) — whole-operation atomicity.
    * Internal paths call the private *Impl methods directly, never the publics.
    */
   private tail: Promise<void> = Promise.resolve();
@@ -87,7 +94,13 @@ export class WorkflowController {
     if (this.workflowAls.getStore()) {
       return Promise.reject(new Error("re-entrant workflow call from within a runner/verifier callback is not supported"));
     }
-    return withWorkflowLock(() => this.workflowAls.run(true, () => this.exclusive(fn)));
+    // Mutex BEFORE the cross-process lock: a same-process concurrent call queues
+    // here instead of burning its 5s run-lock timeout behind a minutes-long
+    // first operation (the queue is the point of the mutex). The ALS re-entry
+    // check above runs at call time; fn itself executes inside als.run once the
+    // run lock is held, so nested calls from runner/verifier callbacks (which
+    // inherit this async context) are still detected.
+    return this.exclusive(() => withWorkflowLock(() => this.workflowAls.run(true, fn)));
   }
 
   private save(record: WorkflowRecord, note?: string): void {
@@ -221,18 +234,82 @@ export class WorkflowController {
     return (this.deps.changedFiles ?? changedFilesFromGit)(record.targetCwd);
   }
 
-  /** path -> sha256 hex of file bytes; unreadable/absent files hash as "MISSING". */
+  /**
+   * path -> sha256 hex of content; unreadable/absent paths hash as "MISSING".
+   * `git status` paths are relative to the repo TOPLEVEL, not targetCwd, so
+   * relative paths resolve against `git rev-parse --show-toplevel` (resolved
+   * once per capture; falls back to targetCwd outside a repo) — joining with a
+   * subdir targetCwd would double the subdir (src/src/...) and hash MISSING.
+   * Files stream through the hash (never read whole into memory); non-regular
+   * files (FIFO/device/...) are hashed from metadata only and never opened.
+   */
   private async hashFiles(cwd: string, paths: string[]): Promise<Record<string, string>> {
+    const base = (await execGit(cwd, ["rev-parse", "--show-toplevel"]))?.trim() || cwd;
     const hashes: Record<string, string> = {};
     for (const path of paths) {
       try {
-        const data = await readFile(isAbsolute(path) ? path : join(cwd, path));
-        hashes[path] = createHash("sha256").update(data).digest("hex");
+        hashes[path] = await this.hashPath(isAbsolute(path) ? path : join(base, path));
       } catch {
         hashes[path] = "MISSING";
       }
     }
     return hashes;
+  }
+
+  private async hashPath(fullPath: string): Promise<string> {
+    const st = await stat(fullPath); // follows symlinks; throws -> caller records MISSING
+    if (st.isDirectory()) return this.hashDirectory(fullPath);
+    if (!st.isFile()) {
+      // FIFO/socket/device: opening could block forever or stream unboundedly
+      // (e.g. /dev/zero) — metadata is a safe change signal.
+      return createHash("sha256").update(`nonfile:${st.size}:${st.mtimeMs}`).digest("hex");
+    }
+    return this.hashRegularFile(fullPath, st);
+  }
+
+  /** Stream-hash a regular file. >512MB: hash only the first 64MB plus size+mtime (bounded memory/time). */
+  private async hashRegularFile(fullPath: string, st: { size: number; mtimeMs: number }): Promise<string> {
+    const cap = st.size > HASH_STREAM_LIMIT_BYTES ? HASH_PREFIX_BYTES : Number.POSITIVE_INFINITY;
+    const hash = createHash("sha256");
+    let seen = 0;
+    for await (const chunk of createReadStream(fullPath)) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (seen + buf.length > cap) {
+        hash.update(buf.subarray(0, cap - seen));
+        seen = cap;
+        break;
+      }
+      hash.update(buf);
+      seen += buf.length;
+    }
+    if (cap !== Number.POSITIVE_INFINITY) hash.update(`|size:${st.size}|mtime:${st.mtimeMs}`);
+    return hash.digest("hex");
+  }
+
+  /** Directory path (collapsed untracked dir): sha256 over sorted entries' names+hashes, files only, depth 1, cap 1000. */
+  private async hashDirectory(dirPath: string): Promise<string> {
+    let names: string[];
+    try {
+      names = await readdir(dirPath);
+    } catch {
+      return "MISSING";
+    }
+    names.sort();
+    const entries = names.slice(0, HASH_DIR_MAX_ENTRIES);
+    const hash = createHash("sha256");
+    for (const name of entries) {
+      let entryHash: string;
+      try {
+        const entryPath = join(dirPath, name);
+        const est = await stat(entryPath);
+        entryHash = est.isFile() ? await this.hashRegularFile(entryPath, est) : `nonfile:${est.size}:${est.mtimeMs}`;
+      } catch {
+        entryHash = "MISSING";
+      }
+      hash.update(`${name}\0${entryHash}\n`);
+    }
+    if (names.length > entries.length) hash.update(`truncated:${names.length}\n`);
+    return hash.digest("hex");
   }
 
   /** Latest capture, diffed (hash-aware) against the baseline. No union across captures. */
@@ -250,10 +327,20 @@ export class WorkflowController {
   }
 
   /**
+   * Single capture point for the verified tree hash: pr.ts `treeSignature`
+   * (content-aware: `git diff HEAD --binary` + untracked contents; sha256("")
+   * when clean). Falls back to sha256("") when the tree cannot be enumerated.
+   * Never throws. Swap the formula HERE only — must stay identical to pr.ts.
+   */
+  private async computeVerifiedTreeHash(cwd: string): Promise<string> {
+    const treeHash = await treeSignature(cwd).catch(() => null);
+    return treeHash ?? createHash("sha256").update("").digest("hex");
+  }
+
+  /**
    * Verification binding captured after verification completes: HEAD sha
-   * (omitted outside a repo) and tree hash = sha256 of sorted
-   * `git status --porcelain` lines joined with "\n" (empty string → sha256 of
-   * "" when clean/not a repo). Never throws.
+   * (omitted outside a repo) and content-aware tree hash via
+   * computeVerifiedTreeHash(). Never throws.
    */
   private async captureVerificationBinding(record: WorkflowRecord): Promise<{
     verifiedHeadSha?: string;
@@ -262,11 +349,9 @@ export class WorkflowController {
   }> {
     const cwd = record.targetCwd;
     const head = (await execGit(cwd, ["rev-parse", "HEAD"]))?.trim();
-    const statusOut = await execGit(cwd, ["status", "--porcelain"]);
-    const lines = (statusOut ?? "").split("\n").filter((line) => line.length > 0).sort();
     return {
       ...(head ? { verifiedHeadSha: head } : {}),
-      verifiedTreeHash: createHash("sha256").update(lines.join("\n")).digest("hex"),
+      verifiedTreeHash: await this.computeVerifiedTreeHash(cwd),
       verifiedAt: new Date().toISOString(),
     };
   }

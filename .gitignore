@@ -11,5 +11,6 @@ logs/
 *.key
 *.pem
 *.log
+*.tgz
 .DS_Store
 .workflow.tmp.json

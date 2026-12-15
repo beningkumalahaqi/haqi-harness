@@ -190,6 +190,52 @@ function hasFailedVerification(record: WorkflowRecord): boolean {
 
 const TERMINAL_STATES: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
 
+/** Mid-flight states a SIGINT/SIGTERM may mark failed; paused states (awaiting_plan_approval /
+ *  awaiting_manual_review) and idle are left resumable as-is. */
+const MID_FLIGHT_STATES: ReadonlySet<string> = new Set([
+  "routing", "investigating", "planning", "implementing",
+  "testing", "verifying", "browser_verification", "creating_pr",
+]);
+let workflowSignalHandlersInstalled = false;
+let workflowSignalHandling = false;
+
+/**
+ * Best-effort graceful interruption for run/plan/resume/start: mark a mid-flight
+ * workflow failed (legal transition preferred, direct state+save fallback), then
+ * exit 128+signo. Limitations: we exit directly, so withWorkflowLock's finally
+ * never runs — the runlock file remains, but its dead-pid stale-break recovers
+ * the next run instantly. Verification grandchildren (npm test children) are NOT
+ * killed: cli.ts cannot reach them portably; they run to completion unattended.
+ * A terminal Ctrl-C still signals the whole foreground process group.
+ */
+function installWorkflowSignalHandlers(): void {
+  if (workflowSignalHandlersInstalled) return;
+  workflowSignalHandlersInstalled = true;
+  const onSignal = (sig: NodeJS.Signals): void => {
+    if (workflowSignalHandling) return; // run once, even if a second signal lands mid-cleanup
+    workflowSignalHandling = true;
+    const signo = (OS_CONSTANTS.signals as Record<string, number>)[sig];
+    try {
+      const record = loadWorkflow();
+      if (record && MID_FLIGHT_STATES.has(record.state)) {
+        const note = `interrupted by ${sig}`;
+        record.error = note;
+        try {
+          transition(record, "failed", note);
+        } catch {
+          record.state = "failed";
+          record.updatedAt = new Date().toISOString();
+          record.history.push({ state: record.state, at: record.updatedAt, note });
+        }
+        saveWorkflow(record);
+      }
+    } catch { /* best-effort: still exit with the conventional signal code */ }
+    process.exit(signo ? 128 + signo : 1);
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+}
+
 /** First non-existing variant of `path`: itself, else `-2`, `-3`, … inserted before a trailing `.json`. */
 function uniqueArchivePath(path: string): string {
   if (!existsSync(path)) return path;
@@ -227,9 +273,11 @@ function archiveExistingWorkflow(): string | null {
 
 /**
  * Archive under the cross-process run lock so the load+rename is serialized against
- * other haqi processes' starts. The lock is released before controller.start():
- * the controller re-acquires the same (non-reentrant) run lock internally, so
- * holding it across start() would deadlock-timeout.
+ * other haqi processes' starts. `withWorkflowLock` is re-entrant within the holding
+ * async context (ALS depth counter in workflow-state), so the --force callers wrap
+ * archive + controller.start()/planOnly() in a single outer withWorkflowLock: the
+ * archive and the controller's internal lock acquisition are atomic w.r.t. other
+ * processes, and the inner acquire re-enters instantly instead of deadlocking.
  */
 async function archiveExistingWorkflowLocked(): Promise<string | null> {
   return withWorkflowLock(async () => archiveExistingWorkflow());
@@ -273,10 +321,21 @@ function assertResumeFlagsSupported(flags: Flags): void {
 async function cmdRun(task: string, flags: Flags): Promise<WorkflowRecord> {
   if (!task.trim()) throw new UsageError('Usage: haqi run "<task>" [--agent karpathy|matt|pstack] [--cwd <dir>] [--mock] [--force] (for a task starting with -, use -- <task>)');
   const opts = runOptions(flags);
-  if (flags.force) await archiveExistingWorkflowLocked();
-  warnIfSubdirWithoutPackageJson(opts.targetCwd);
   const controller = makeController(flags);
-  const record = await controller.start(task, opts);
+  // --force: archive + start atomically under one outer run lock (the lock is
+  // re-entrant, so the controller's internal acquisition re-enters instantly).
+  // Non-force path unchanged: the controller acquires the lock internally.
+  let record: WorkflowRecord;
+  if (flags.force) {
+    record = await withWorkflowLock(async () => {
+      await archiveExistingWorkflowLocked();
+      warnIfSubdirWithoutPackageJson(opts.targetCwd);
+      return controller.start(task, opts);
+    });
+  } else {
+    warnIfSubdirWithoutPackageJson(opts.targetCwd);
+    record = await controller.start(task, opts);
+  }
   console.log(`\nRouted to ${record.agent} — ${record.routeReason}`);
   printRecord(record);
   if (record.state === "awaiting_plan_approval") console.log("\nPaused for plan approval: `haqi resume --approve-plan` to implement.");
@@ -284,12 +343,22 @@ async function cmdRun(task: string, flags: Flags): Promise<WorkflowRecord> {
 }
 
 async function cmdPlan(task: string, flags: Flags): Promise<WorkflowRecord> {
-  if (!task.trim()) throw new UsageError('Usage: haqi plan "<task>" (for a task starting with -, use -- <task>)');
+  if (!task.trim()) throw new UsageError('Usage: haqi plan "<task>" [--force] (for a task starting with -, use -- <task>)');
   const opts = runOptions(flags, "plan");
-  if (flags.force) await archiveExistingWorkflowLocked();
-  warnIfSubdirWithoutPackageJson(opts.targetCwd);
   const controller = makeController(flags);
-  const record = await controller.planOnly(task, opts);
+  // --force: archive + planOnly atomically under one outer run lock (re-entrant:
+  // the controller's internal acquisition re-enters instantly). See cmdRun.
+  let record: WorkflowRecord;
+  if (flags.force) {
+    record = await withWorkflowLock(async () => {
+      await archiveExistingWorkflowLocked();
+      warnIfSubdirWithoutPackageJson(opts.targetCwd);
+      return controller.planOnly(task, opts);
+    });
+  } else {
+    warnIfSubdirWithoutPackageJson(opts.targetCwd);
+    record = await controller.planOnly(task, opts);
+  }
   console.log(`\nRouted to ${record.agent} — ${record.routeReason}\n`);
   printRecord(record);
   return record;
@@ -325,75 +394,97 @@ function cleanDiffstat(diffstat: string): string {
 
 async function cmdPr(flags: Flags): Promise<void> {
   assertNoPositionals("pr", flags, "Usage: haqi pr [--yes|--dry-run]");
-  const record = loadWorkflow();
-  if (!record) throw new Error("No workflow. Run a task first.");
-  const logger = makeLogger();
-  const logState = (note: string): void =>
-    logger.log("state", { workflowId: record.id, agent: record.agent ?? undefined, state: record.state, note });
-  // Authorization is ephemeral: never let a stale persisted flag survive into a preview.
-  if (record.config.prAuthorized) {
-    record.config.prAuthorized = false;
+  // Serialize the whole load->modify->save flow under the cross-process run lock:
+  // without it, a concurrent `resume --reverify` or second `pr --yes` loads a stale
+  // rev and clobbers this process's saves (lost updates; stale revs also trip the
+  // rev-CAS in saveWorkflow). Loading fresh inside the lock makes each pr flow
+  // atomic across processes. No deadlock: previewPr/createPr (pr.ts) take only
+  // their own branch lock under logs/, never the workflow runlock, and the
+  // controller is not involved.
+  await withWorkflowLock(async () => {
+    const record = loadWorkflow();
+    if (!record) throw new Error("No workflow. Run a task first.");
+    const logger = makeLogger();
+    const logState = (note: string): void =>
+      logger.log("state", { workflowId: record.id, agent: record.agent ?? undefined, state: record.state, note });
+    // Authorization is ephemeral: never let a stale persisted flag survive into a preview.
+    if (record.config.prAuthorized) {
+      record.config.prAuthorized = false;
+      saveWorkflow(record);
+    }
+    if (record.config.mode === "plan") {
+      throw new Error("Cannot create a PR for a plan-only workflow (mode=plan): nothing was implemented. Review the plan with `haqi status`, then start fresh with `haqi run` to implement.");
+    }
+    if (record.state !== "awaiting_manual_review" && record.state !== "creating_pr") {
+      throw new Error(`PR creation requires state=awaiting_manual_review (current: ${record.state}).`);
+    }
+    const preview = await previewPr(record);
+    console.log(`PR preview (branch ${displayBranch(preview)} -> ${preview.targetBranch}):`);
+    console.log(`  title: ${preview.title}`);
+    console.log(`  files: ${preview.changedFiles.join(", ") || "(none)"}`);
+    const diffstat = cleanDiffstat(preview.diffstat);
+    if (diffstat) console.log(diffstat);
+    if (preview.blockers.length) {
+      console.log(`  BLOCKERS: ${preview.blockers.join("; ")}`);
+    }
+    // --dry-run preview always exits 0, but blockers above are still shown.
+    if (flags.dryRun) {
+      console.log("\n--dry-run: no PR created.");
+      return;
+    }
+    if (preview.blockers.length) {
+      if (flags.yes) throw new Error("Cannot create PR until blockers are resolved.");
+      return;
+    }
+    if (!flags.yes) {
+      console.log("\nNo PR created. Re-run with `haqi pr --yes` to explicitly authorize push + PR creation.");
+      return;
+    }
+    // Explicit authorization path. prAuthorized is set ONLY immediately before
+    // createPr(record) (which requires it) and cleared in `finally` on both
+    // success and failure, so the persisted record never retains authorization.
+    if (record.state !== "creating_pr") {
+      transition(record, "creating_pr", "explicitly authorized via `haqi pr --yes`");
+    }
     saveWorkflow(record);
-  }
-  if (record.config.mode === "plan") {
-    throw new Error("Cannot create a PR for a plan-only workflow (mode=plan): nothing was implemented. Review the plan with `haqi status`, then start fresh with `haqi run` to implement.");
-  }
-  if (record.state !== "awaiting_manual_review" && record.state !== "creating_pr") {
-    throw new Error(`PR creation requires state=awaiting_manual_review (current: ${record.state}).`);
-  }
-  const preview = await previewPr(record);
-  console.log(`PR preview (branch ${displayBranch(preview)} -> ${preview.targetBranch}):`);
-  console.log(`  title: ${preview.title}`);
-  console.log(`  files: ${preview.changedFiles.join(", ") || "(none)"}`);
-  const diffstat = cleanDiffstat(preview.diffstat);
-  if (diffstat) console.log(diffstat);
-  if (preview.blockers.length) {
-    console.log(`  BLOCKERS: ${preview.blockers.join("; ")}`);
-  }
-  // --dry-run preview always exits 0, but blockers above are still shown.
-  if (flags.dryRun) {
-    console.log("\n--dry-run: no PR created.");
-    return;
-  }
-  if (preview.blockers.length) {
-    if (flags.yes) throw new Error("Cannot create PR until blockers are resolved.");
-    return;
-  }
-  if (!flags.yes) {
-    console.log("\nNo PR created. Re-run with `haqi pr --yes` to explicitly authorize push + PR creation.");
-    return;
-  }
-  // Explicit authorization path. prAuthorized is set ONLY immediately before
-  // createPr(record) (which requires it) and cleared in `finally` on both
-  // success and failure, so the persisted record never retains authorization.
-  if (record.state !== "creating_pr") {
-    transition(record, "creating_pr", "explicitly authorized via `haqi pr --yes`");
-  }
-  saveWorkflow(record);
-  logState("explicitly authorized via `haqi pr --yes`");
-  record.config.prAuthorized = true;
-  try {
-    const { url } = await createPr(record);
-    record.prUrl = url;
-    transition(record, "completed", `PR created: ${url}`);
-    console.log(`\nPR created: ${url}`);
-  } catch (err) {
-    try { transition(record, "awaiting_manual_review", "PR creation failed; back to review"); } catch { /* keep state */ }
-    throw err;
-  } finally {
-    record.config.prAuthorized = false;
-    saveWorkflow(record);
-    const finalState: string = record.state; // transition() mutated it; TS narrowing still sees the pre-PR state
-    logState(finalState === "completed" ? `PR created: ${record.prUrl}` : "PR creation failed; back to manual review");
-  }
+    logState("explicitly authorized via `haqi pr --yes`");
+    record.config.prAuthorized = true;
+    try {
+      const { url } = await createPr(record);
+      record.prUrl = url;
+      transition(record, "completed", `PR created: ${url}`);
+      console.log(`\nPR created: ${url}`);
+    } catch (err) {
+      try { transition(record, "awaiting_manual_review", "PR creation failed; back to review"); } catch { /* keep state */ }
+      throw err;
+    } finally {
+      record.config.prAuthorized = false;
+      saveWorkflow(record);
+      const finalState: string = record.state; // transition() mutated it; TS narrowing still sees the pre-PR state
+      logState(finalState === "completed" ? `PR created: ${record.prUrl}` : "PR creation failed; back to manual review");
+    }
+  });
 }
 
 /** Spawn pi and mirror its exit: normal code, 128+signo when killed by a signal, 127 when pi cannot be found. */
 function spawnPi(args: string[], env: NodeJS.ProcessEnv, cwd: string | undefined, label: string): void {
   const child = spawn("pi", args, { stdio: "inherit", env, cwd });
+  // Forward termination signals to pi: a signal sent only to this wrapper would
+  // otherwise orphan the child. The exit mirror below then reports 128+signo.
+  let pendingSignal: NodeJS.Signals | null = null;
+  const forward = (sig: NodeJS.Signals): void => {
+    if (pendingSignal) return;
+    pendingSignal = sig;
+    try { child.kill(sig); } catch { /* child already gone */ }
+  };
+  process.on("SIGINT", forward);
+  process.on("SIGTERM", forward);
   child.on("exit", (code, signal) => {
-    if (signal) {
-      const signo = (OS_CONSTANTS.signals as Record<string, number>)[signal];
+    process.removeListener("SIGINT", forward);
+    process.removeListener("SIGTERM", forward);
+    const sig = pendingSignal ?? signal;
+    if (sig) {
+      const signo = (OS_CONSTANTS.signals as Record<string, number>)[sig];
       process.exit(signo ? 128 + signo : 1);
     }
     process.exit(code ?? 0);
@@ -456,7 +547,7 @@ function cmdAuth(extra: string[]): void {
   // redirect credentials away from haqi's local agent dir. Reject it (exit 2).
   for (const a of extra) {
     if (a === "--") break;
-    if (a === "--agent-dir") {
+    if (a === "--agent-dir" || a.startsWith("--agent-dir=")) {
       throw new UsageError(
         "--agent-dir is not allowed through `haqi auth`: it would override haqi's isolated local agent dir (.pi-agent). Remove --agent-dir and retry.",
       );
@@ -575,7 +666,9 @@ async function cmdStart(flags: Flags): Promise<void> {
       else if (cmd === "resume") noteFailedVerification(await cmdResume(resumeFlags(flags, rest)));
       else if (cmd === "agents") console.log(agentsSummary());
       else if (cmd === "skills") console.log(skillsSummary());
-      else console.log(`Unknown command "${cmd}". Try: run/plan/status/review/resume/agents/skills/exit`);
+      // Unknown commands (incl. `pr`, not a REPL command) also fail the session,
+      // like thrown inner errors — a scripted REPL must not exit 0 on a typo.
+      else { anyFailed = true; console.log(`Unknown command "${cmd}". Try: run/plan/status/review/resume/agents/skills/exit`); }
     } catch (err) {
       anyFailed = true;
       console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
@@ -721,8 +814,14 @@ async function main(): Promise<void> {
 
   // Per-command help/version: `<cmd> --help` / `<cmd> --version` (before any
   // `--` separator) prints help/version, exit 0. pi/auth dispatched above are exempt.
-  for (const token of rest) {
+  // Value-aware walk: a token consumed as the value of --agent/--cwd/--model is
+  // skipped, so `run --cwd --version x` falls through to parseFlags' UsageError
+  // instead of printing the version. `--flag=value` forms are single tokens.
+  const VALUE_FLAGS = new Set(["--agent", "--cwd", "--model"]);
+  for (let i = 0; i < rest.length; i++) {
+    const token = rest[i] as string;
     if (token === "--") break;
+    if (VALUE_FLAGS.has(token)) { i++; continue; }
     if (token === "--help" || token === "-h") {
       printHelp();
       return;
@@ -739,6 +838,11 @@ async function main(): Promise<void> {
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
     process.exit(2);
+  }
+  // Graceful SIGINT/SIGTERM marking for workflow commands only; pi/auth dispatched
+  // above manage their own child process via spawnPi signal forwarding.
+  if (command === "run" || command === "plan" || command === "resume" || command === "start") {
+    installWorkflowSignalHandlers();
   }
   switch (command) {
     case "start":
@@ -772,9 +876,11 @@ async function main(): Promise<void> {
       await cmdPr(flags);
       break;
     case "agents":
+      assertNoPositionals(command, flags, "Usage: haqi agents");
       console.log(agentsSummary());
       break;
     case "skills":
+      assertNoPositionals(command, flags, "Usage: haqi skills");
       console.log(skillsSummary());
       break;
     case "doctor":
