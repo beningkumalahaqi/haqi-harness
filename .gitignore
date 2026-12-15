@@ -1,0 +1,11 @@
+node_modules/
+dist/
+vendor/
+.pi-agent/*
+!.pi-agent/settings.json
+state/
+logs/
+.env
+*.log
+.DS_Store
+.workflow.tmp.json

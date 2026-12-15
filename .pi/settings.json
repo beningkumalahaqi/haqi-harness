@@ -1,0 +1,6 @@
+{
+  "$schema": "https://pi.dev/schemas/settings.schema.json",
+  "sessionDir": "../.pi-agent/sessions",
+  "quietStartup": false,
+  "enableSkillCommands": true
+}

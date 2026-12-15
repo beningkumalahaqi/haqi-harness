@@ -1,0 +1,106 @@
+# Haqi Harness
+
+A personal, project-local Pi coding-agent orchestrator. **Main** routes each task to
+exactly one specialist — **Pstack** (autonomous/large), **Matt** (TDD/normal engineering),
+or **Karpathy** (minimal/small) — and a TypeScript workflow controller enforces the gates
+(plan approval → implementation → verification → conditional browser check → manual review → optional PR).
+Pi (`@earendil-works/pi-coding-agent` SDK) is the runtime; the harness adds orchestration,
+resource isolation, and workflow enforcement only.
+
+## Quick start
+
+```bash
+cd haqi-harness
+npm install
+npm run build
+
+# Authenticate the ISOLATED runtime (writes only .pi-agent/auth.json) — one of:
+node dist/cli.js auth login                 # interactive provider login, local only
+ANTHROPIC_API_KEY=... node dist/cli.js run "..."   # or any provider key via env
+
+node dist/cli.js doctor
+node dist/cli.js agents
+node dist/cli.js run "Implement backend API endpoint for invoices"     # Matt; pauses for plan approval
+node dist/cli.js resume --approve-plan                                 # implement → verify → manual review
+node dist/cli.js review
+node dist/cli.js pr --yes                                              # explicit; preview first with `haqi pr`
+```
+
+Offline deterministic smoke (no model call): add `--mock` (or `HAQI_MOCK=1`) to `run`/`plan`.
+Optional shortcut: `alias haqi='node /path/to/haqi-harness/dist/cli.js'` in your own shell session.
+
+## Isolation strategy (verified against docs.pi.dev + Pi 1.6/1.10 SDK)
+
+`.pi/` alone is **not** isolation: Pi also loads `~/.pi/agent` skills/extensions/SYSTEM/AGENTS
+and merges user+project settings. The harness therefore never uses default discovery:
+
+| Layer | Mechanism |
+|---|---|
+| Agent dir | SDK `agentDir` / `PI_CODING_AGENT_DIR` = `<harness>/.pi-agent/` (auth, models, sessions live here) |
+| Settings | `SettingsManager.inMemory(...)` — global settings never read (SDK runs) |
+| Skills | Custom `ResourceLoader` returns **only** the routed agent's skills from `skills/<agent>/` (Main: none) |
+| Extensions/prompts/themes | Always empty in SDK runs; `--no-extensions --no-skills --no-prompt-templates --no-themes` + explicit `--skill` in `haqi pi` mode |
+| Context files | Target project's `AGENTS.md`/`CLAUDE.md` loaded explicitly (bounded); global agent-dir context never loaded; `--no-context-files` in subprocess mode |
+| Credentials | Local `.pi-agent/auth.json` (via `haqi auth`) or provider env keys passed to `ModelRuntime.setRuntimeApiKey` at runtime. Secrets are never copied from `~/.pi/agent` and never committed (`.pi-agent/` gitignored) |
+| Sessions/logs/state | `<harness>/.pi-agent/sessions/`, `logs/*.jsonl`, `state/workflow.json` — all inside this directory |
+
+Limitation: custom providers defined only in global `~/.pi/agent/models.json` are unavailable
+until re-created locally (`.pi-agent/models.json`) or via env keys — deliberate, since importing
+global config would break isolation.
+
+## Agents & skills
+
+| Agent | Role | Skills (local copies; upstream vendored in `vendor/`, gitignored) |
+|---|---|---|
+| Main | Router/orchestrator; never implements; loads no skills | 0 — `agents/main.md` |
+| Pstack | Large/multi-stage/autonomous work | 35 selected of 53 upstream (`poteto-mode`, `figure-it-out`, `architect`, `arena`, `swarm`, `blast-radius`, `how`, `why`, `recall`, `interrogate`, `teach`, `tdd`, `no-comments`, `typescript-best-practices`, `show-me-your-work`, verification skills, `unslop`, `technical-writing`, + 16 principles) — https://github.com/painhardcore/pstack |
+| Matt | Normal features, TDD, backend/API/DB | 11 from `skills/engineering` (`ask-matt`, `tdd`, `code-review`, `diagnosing-bugs`, `domain-modeling`, `codebase-design`, `improve-codebase-architecture`, `implement`, `research`, `grill-with-docs`, `prototype`) — https://github.com/mattpocock/skills |
+| Karpathy | Small/low-risk/minimal changes | 1 (`karpathy-guidelines`: Think Before Coding, Simplicity First, Surgical Changes, Goal-Driven Execution) — https://github.com/multica-ai/andrej-karpathy-skills (community adaptation, not by Karpathy; no LICENSE file upstream, MIT in skill frontmatter) |
+
+Excluded deliberately: pstack personality/video skills (`bro`, `ketchup*`), niche (`statechart`,
+`benchmark-checklist`, `correct`, `sharpen`, `in-your-own-words`, formal-verification pair,
+`principle-never-block-on-the-human` — conflicts with approval gates, remaining principles);
+Matt `setup-matt-pocock-skills` (would modify global config), `triage`/`wayfinder`/`to-spec`/
+`to-tickets`/`wizard`/`retro`/`pr`/`implement-spec`/`misc`/`in-progress`/`deprecated`/`productivity/*`.
+
+## Routing policy
+
+Deterministic classifier (`src/router.ts`, mirrored in `agents/main.md`); `--agent` always wins.
+Karpathy ← trivial/cosmetic/minimal signals · Matt ← backend/API/DB/TDD/regression signals ·
+Pstack ← large/architecture/migration/autonomous signals. No signals or ties → Matt (safe middle,
+flagged ambiguous). Language alone never decides.
+
+## Workflow state machine
+
+`idle → routing → investigating → planning → awaiting_plan_approval? → implementing → testing →
+verifying → browser_verification? → awaiting_manual_review (STOP) → creating_pr? → completed`
+(+ `failed`/`cancelled`). Illegal transitions throw in code. Defaults: plan approval ON for
+Matt/Pstack, OFF for Karpathy (`--approve-plan`/`--no-approve-plan` override); TDD expected for
+Matt/Pstack behavior changes; browser verification only when UI change is warranted and a browser
+tool exists; PR only via `haqi pr --yes`. State persists in `state/workflow.json` for `resume`.
+Verification runs whitelisted target scripts (`test/typecheck/lint/build/check` from target
+`package.json`); Playwright/E2E are blocked unless `--allow-e2e`. Browser check uses the
+`agent-browser` CLI if present (`HAQI_BROWSER_URL` for dev server), else reports `skipped` honestly.
+
+## CLI
+
+`start` (interactive) · `run "<task>"` · `plan "<task>"` · `resume [--approve-plan]` · `status` ·
+`review` · `pr [--yes|--dry-run]` · `agents` · `skills` · `pi --agent=…` (isolated pi subprocess) ·
+`auth …` · `doctor`. Flags: `--agent --cwd --model provider/id --mock --browser/--no-browser --allow-e2e`.
+Target project defaults to the cwd you invoke from (`--cwd` to override).
+
+## Development
+
+```bash
+npm run build   # tsc → dist/
+npm test        # node:test — routing, transitions, plan-approval pause/resume, persistence,
+                # skill isolation (incl. no ~/.pi/agent leakage), verification E2E blocking,
+                # conditional browser, PR authorization gate; mock runner, no paid model calls
+```
+
+## Known limitations
+
+- TDD/browser/PR steps inside the LLM run rely on specialist prompts + controller gates around them; the controller enforces *when* phases run and checks results, not LLM internals.
+- Browser verification needs `agent-browser` on PATH + `HAQI_BROWSER_URL` (or `index.html`); otherwise skipped with reason — never faked.
+- Real model runs need local auth (`haqi auth login`) or a provider env key; global Pi credentials are intentionally not reused.
+- Single active workflow at a time (`state/workflow.json`); no web dashboard, no database.

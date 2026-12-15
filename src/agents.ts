@@ -1,0 +1,91 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { PATHS } from "./paths.js";
+
+export type AgentId = "main" | "pstack" | "matt" | "karpathy";
+export type SpecialistId = Exclude<AgentId, "main">;
+
+export interface AgentDef {
+  id: AgentId;
+  displayName: string;
+  role: string;
+  promptFile: string; // agents/<id>.md (fallback inline if missing)
+  skillsSubdir: string | null; // skills/<subdir>; null = no skills (main)
+  sourceRepo: string;
+  defaultRequirePlanApproval: boolean;
+  tddExpected: boolean;
+  defaultThinking: string;
+  sourceNote: string;
+}
+
+export const AGENTS: Record<AgentId, AgentDef> = {
+  main: {
+    id: "main",
+    displayName: "Main",
+    role: "Orchestrator and task router. Never implements; routes to exactly one specialist by default.",
+    promptFile: "main.md",
+    skillsSubdir: null,
+    sourceRepo: "— (harness-owned)",
+    defaultRequirePlanApproval: false,
+    tddExpected: false,
+    defaultThinking: "medium",
+    sourceNote: "Harness-owned routing prompt. Loads no specialist skills.",
+  },
+  pstack: {
+    id: "pstack",
+    displayName: "Pstack",
+    role: "Autonomous engineering workflow specialist for large, complex, multi-stage work.",
+    promptFile: "pstack.md",
+    skillsSubdir: "pstack",
+    sourceRepo: "https://github.com/painhardcore/pstack",
+    defaultRequirePlanApproval: true,
+    tddExpected: true,
+    defaultThinking: "high",
+    sourceNote: "Selected subset (35) of 53 upstream skills; vendored copy in vendor/pstack.",
+  },
+  matt: {
+    id: "matt",
+    displayName: "Matt",
+    role: "Disciplined TDD and engineering specialist for normal features and behavior changes.",
+    promptFile: "matt.md",
+    skillsSubdir: "matt",
+    sourceRepo: "https://github.com/mattpocock/skills",
+    defaultRequirePlanApproval: true,
+    tddExpected: true,
+    defaultThinking: "medium",
+    sourceNote: "Selected subset (11) from skills/engineering; vendored copy in vendor/matt-skills.",
+  },
+  karpathy: {
+    id: "karpathy",
+    displayName: "Karpathy",
+    role: "Minimalist, focused implementation specialist for small, low-risk changes.",
+    promptFile: "karpathy.md",
+    skillsSubdir: "karpathy",
+    sourceRepo: "https://github.com/multica-ai/andrej-karpathy-skills",
+    defaultRequirePlanApproval: false,
+    tddExpected: false,
+    defaultThinking: "low",
+    sourceNote: "Single community skill karpathy-guidelines (no LICENSE file in upstream repo; MIT declared in SKILL.md frontmatter).",
+  },
+};
+
+export const SPECIALISTS: SpecialistId[] = ["pstack", "matt", "karpathy"];
+
+export function getAgent(id: string): AgentDef {
+  const def = AGENTS[id as AgentId];
+  if (!def) throw new Error(`Unknown agent "${id}". Known: ${Object.keys(AGENTS).join(", ")}`);
+  return def;
+}
+
+export function loadAgentPrompt(id: AgentId): string {
+  const def = getAgent(id);
+  const file = join(PATHS.agentsDir, def.promptFile);
+  if (existsSync(file)) return readFileSync(file, "utf8").trim();
+  return `You are the ${def.displayName} agent. ${def.role}`;
+}
+
+/** Directory containing this agent's skills, or null for main. */
+export function agentSkillsDir(id: AgentId): string | null {
+  const def = getAgent(id);
+  return def.skillsSubdir ? join(PATHS.skillsDir, def.skillsSubdir) : null;
+}

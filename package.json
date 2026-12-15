@@ -1,0 +1,22 @@
+{
+  "name": "haqi-harness",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Project-local Pi coding-agent orchestrator: Main routes, specialists (Pstack/Matt/Karpathy) implement behind workflow gates.",
+  "type": "module",
+  "bin": { "haqi": "./dist/cli.js" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test \"tests/*.test.js\"",
+    "start": "node ./dist/cli.js"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "^1.6.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0",
+    "@types/node": "^24.0.0"
+  }
+}

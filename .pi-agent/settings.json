@@ -1,0 +1,11 @@
+{
+  "theme": "dark",
+  "quietStartup": false,
+  "defaultThinkingLevel": "medium",
+  "defaultProjectTrust": "ask",
+  "enableSkillCommands": true,
+  "packages": [],
+  "extensions": [],
+  "skills": [],
+  "prompts": []
+}

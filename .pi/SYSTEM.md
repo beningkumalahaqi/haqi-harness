@@ -1,0 +1,1 @@
+Haqui Harness project config. Preferred entry point is the `haqi` CLI (SDK mode with a custom isolated ResourceLoader), not raw `pi` in this directory. If you are running via `haqi pi`, your agent prompt and skills were supplied explicitly by the harness launcher; do not load global skills/extensions from ~/.pi/agent.
