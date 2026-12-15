@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, constants, existsSync, mkdirSync, statSync } from "node:fs";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { isAbsolute, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { BrowserResult } from "./workflow-state.js";
 import { PATHS } from "./paths.js";
 
@@ -31,10 +31,12 @@ function run(cmd: string, args: string[], timeoutMs = 60_000): Promise<{ ok: boo
 
 /**
  * HAQI_BROWSER_CMD policy: reject values containing whitespace (or starting with "-").
- * A value containing "/" is treated as a path and must exist, be a file, and be
- * executable. Any other (bare) value must be found via `which`. This prevents a
- * configured value such as "agent-browser --evil" or an arbitrary shell fragment
- * from being executed; execFile never invokes a shell either way.
+ * A value containing "/" is treated as a path and must be ABSOLUTE (relative
+ * paths like ./bin/x would resolve against the harness process cwd, not the
+ * target — rejected), exist, be a file, and be executable. Any other (bare)
+ * value must be found via `which`. This prevents a configured value such as
+ * "agent-browser --evil" or an arbitrary shell fragment from being executed;
+ * execFile never invokes a shell either way.
  */
 async function resolveBrowserCmd(
   raw: string | undefined,
@@ -44,6 +46,9 @@ async function resolveBrowserCmd(
     return { error: `Invalid HAQI_BROWSER_CMD "${cmd}": must be a bare command name on PATH or an executable path, without whitespace.` };
   }
   if (cmd.includes("/")) {
+    if (!isAbsolute(cmd)) {
+      return { error: `Invalid HAQI_BROWSER_CMD "${cmd}": paths must be absolute (relative paths are rejected).` };
+    }
     try {
       accessSync(cmd, constants.X_OK);
       if (!statSync(cmd).isFile()) throw new Error("not a file");
@@ -58,11 +63,30 @@ async function resolveBrowserCmd(
   return { cmd };
 }
 
+/** Strip any userinfo so credentials never leak into persisted reasons/logs. */
+function redactUserinfo(raw: string): string {
+  try {
+    const u = new URL(raw);
+    if (u.username || u.password) {
+      u.username = "";
+      u.password = "";
+      return u.href;
+    }
+    return raw;
+  } catch {
+    return raw.replace(/\/\/[^/@\s]*@/, "//***@");
+  }
+}
+
 /**
  * Validate HAQI_BROWSER_URL, falling back to <cwd>/index.html as a file URL.
- * Only http/https/file URLs are allowed and values starting with "-" are rejected,
- * so the URL can never be interpreted as a flag by the browser CLI. A validated
- * URL is then passed as-is (no "--" separator is used).
+ * Only http/https/file URLs are allowed; values starting with "-" are rejected
+ * so the URL can never be interpreted as a flag by the browser CLI. The
+ * NORMALIZED `parsed.href` (percent-encoded, parser-canonical) is passed to
+ * the CLI — never the raw input, whose embedded whitespace/control characters
+ * the WHATWG parser would silently strip, creating a validator/downstream
+ * parser differential. Embedded credentials and whitespace/control characters
+ * are rejected outright; `file:` URLs must name an existing path.
  */
 function resolveBrowserUrl(
   raw: string | undefined,
@@ -77,22 +101,50 @@ function resolveBrowserUrl(
       invalid: false,
     };
   }
+  const shown = redactUserinfo(trimmed);
   if (trimmed.startsWith("-")) {
-    return { error: `Invalid HAQI_BROWSER_URL "${trimmed}": URLs starting with "-" are rejected.`, invalid: true };
+    return { error: `Invalid HAQI_BROWSER_URL "${shown}": URLs starting with "-" are rejected.`, invalid: true };
+  }
+  if (/[\s\u0000-\u001f\u007f]/.test(trimmed)) {
+    return { error: `Invalid HAQI_BROWSER_URL "${shown}": URLs must not contain whitespace or control characters.`, invalid: true };
   }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    return { error: `Invalid HAQI_BROWSER_URL "${trimmed}": not a valid URL.`, invalid: true };
+    return { error: `Invalid HAQI_BROWSER_URL "${shown}": not a valid URL.`, invalid: true };
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:" && parsed.protocol !== "file:") {
-    return { error: `Invalid HAQI_BROWSER_URL "${trimmed}": only http, https, and file URLs are allowed.`, invalid: true };
+    return { error: `Invalid HAQI_BROWSER_URL "${shown}": only http, https, and file URLs are allowed.`, invalid: true };
   }
-  if ((parsed.protocol === "http:" || parsed.protocol === "https:") && !parsed.hostname) {
-    return { error: `Invalid HAQI_BROWSER_URL "${trimmed}": http/https URLs must include a host.`, invalid: true };
+  if (parsed.username || parsed.password) {
+    return { error: `Invalid HAQI_BROWSER_URL "${shown}": URLs with embedded credentials are not allowed.`, invalid: true };
   }
-  return { url: trimmed };
+  if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+    if (!parsed.hostname || !parsed.host) {
+      return { error: `Invalid HAQI_BROWSER_URL "${shown}": http/https URLs must include a host.`, invalid: true };
+    }
+    // `http:///path` parses (host="path") only by collapsing the extra slash —
+    // reject the triple-slash form in the raw input so the host is unambiguous.
+    if (/^https?:\/\/\//i.test(trimmed)) {
+      return { error: `Invalid HAQI_BROWSER_URL "${shown}": http/https URLs must include a host after "//".`, invalid: true };
+    }
+  }
+  if (parsed.protocol === "file:") {
+    if (!parsed.pathname || parsed.pathname === "/") {
+      return { error: `Invalid HAQI_BROWSER_URL "${shown}": file URLs must name a file path.`, invalid: true };
+    }
+    let filePath: string;
+    try {
+      filePath = fileURLToPath(parsed);
+    } catch {
+      return { error: `Invalid HAQI_BROWSER_URL "${shown}": not a valid file path.`, invalid: true };
+    }
+    if (!existsSync(filePath)) {
+      return { error: `Invalid HAQI_BROWSER_URL "${shown}": file does not exist.`, invalid: true };
+    }
+  }
+  return { url: parsed.href };
 }
 
 export interface BrowserVerifier {
@@ -150,6 +202,12 @@ export const noBrowserVerifier: BrowserVerifier = {
   },
 };
 
+/**
+ * Changed files via `git status --porcelain -z`. On any error (git missing,
+ * not a repo, timeout, …) returns [] — indistinguishable from a clean tree,
+ * so callers must not treat [] as proof nothing changed (browserWarranted
+ * may false-negative in that case; accepted, documented behavior).
+ */
 export function changedFilesFromGit(targetCwd: string): Promise<string[]> {
   return new Promise((resolve) => {
     execFile(

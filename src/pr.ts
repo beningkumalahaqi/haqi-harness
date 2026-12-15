@@ -54,9 +54,10 @@ export async function previewPr(record: WorkflowRecord): Promise<PrPreview> {
   if (!isRepo) blockers.push("target is not a git repository");
   if (!(await git(cwd, ["remote", "get-url", "origin"])).ok) blockers.push("no git remote 'origin'");
 
-  const branchRes = await git(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
-  const branch = branchRes.out || "(unknown)";
-  if (branchRes.ok && branchRes.out === "HEAD") blockers.push("detached HEAD (no branch checked out)");
+  const branchRes = await gitRaw(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const branch = branchRes.ok && branchRes.out.trim() ? branchRes.out.trim() : "(unknown)";
+  if (branchRes.ok && branch === "HEAD") blockers.push("detached HEAD (no branch checked out)");
+  if (isRepo && !branchRes.ok) blockers.push("no commits on HEAD (could not resolve current branch)");
 
   const targetBranch = process.env.HAQI_PR_BASE?.trim() || "main";
   const baseInvalid = targetBranch.startsWith("-");
@@ -69,26 +70,43 @@ export async function previewPr(record: WorkflowRecord): Promise<PrPreview> {
   const dirty = statusRes.ok && statusFiles.length > 0;
   if (dirty) blockers.push("uncommitted changes present (dirty working tree)");
 
-  // Diff vs base: `<base>...HEAD`, falling back to the merge-base of base and HEAD.
+  // Resolve the base ref: local branch first, then origin/<base> (the base may
+  // exist only as a remote-tracking ref if it was never checked out locally).
+  let resolvedBase: string | null = null;
+  if (!baseInvalid && isRepo) {
+    if ((await git(cwd, ["rev-parse", "--verify", "--quiet", `${targetBranch}^{commit}`])).ok) {
+      resolvedBase = targetBranch;
+    } else if ((await git(cwd, ["rev-parse", "--verify", "--quiet", `origin/${targetBranch}^{commit}`])).ok) {
+      resolvedBase = `origin/${targetBranch}`;
+    } else {
+      blockers.push(`base branch "${targetBranch}" not found locally or on origin`);
+    }
+  }
+
+  // Diff vs base: `<resolvedBase>...HEAD`, falling back to its merge-base with HEAD.
+  // Raw stdout is returned (no stderr merge / trim) so `--name-only -z` output
+  // can be split on NUL with filenames preserved exactly (spaces, newlines,
+  // unicode, leading/trailing spaces are all raw in -z mode).
   async function diffAgainstBase(args: string[]): Promise<{ ok: boolean; out: string }> {
-    const first = await git(cwd, ["diff", ...args, `${targetBranch}...HEAD`]);
+    if (!resolvedBase) return { ok: false, out: "" };
+    const first = await gitRaw(cwd, ["diff", ...args, `${resolvedBase}...HEAD`]);
     if (first.ok) return first;
-    const mergeBase = await git(cwd, ["merge-base", targetBranch, "HEAD"]);
-    if (!mergeBase.ok || !mergeBase.out) return first;
-    return git(cwd, ["diff", ...args, `${mergeBase.out}...HEAD`]);
+    const mergeBase = await git(cwd, ["merge-base", resolvedBase, "HEAD"]);
+    if (!mergeBase.ok || !mergeBase.out) return { ok: false, out: "" };
+    return gitRaw(cwd, ["diff", ...args, `${mergeBase.out}...HEAD`]);
   }
   let diffstat = "";
   let diffFiles: string[] = [];
   let diffOk = false;
-  if (!baseInvalid) {
+  if (resolvedBase) {
     const statRes = await diffAgainstBase(["--stat"]);
     diffOk = statRes.ok;
-    diffstat = statRes.ok ? statRes.out : "";
-    const nameRes = await diffAgainstBase(["--name-only"]);
+    diffstat = statRes.ok ? statRes.out.trim() : "";
+    const nameRes = await diffAgainstBase(["--name-only", "-z"]);
     diffOk = diffOk && nameRes.ok;
-    diffFiles = nameRes.ok ? nameRes.out.split("\n").map((l) => l.trim()).filter(Boolean) : [];
+    diffFiles = nameRes.ok ? nameRes.out.split("\0").filter(Boolean) : [];
   }
-  if (isRepo && !baseInvalid && !diffOk) {
+  if (isRepo && !baseInvalid && resolvedBase && !diffOk) {
     blockers.push(`could not diff against base "${targetBranch}" (base ref may not exist)`);
   }
 
@@ -112,8 +130,17 @@ export async function previewPr(record: WorkflowRecord): Promise<PrPreview> {
 
   const browserWarrantedNow =
     Boolean(record.config?.browserVerificationWarranted) || browserWarranted(changedFiles, record.task ?? "");
-  if (browserWarrantedNow && record.browser?.status === "failed") {
-    blockers.push(`browser verification failed when warranted: ${record.browser.reason}`);
+  if (browserWarrantedNow) {
+    const browserResult = record.browser;
+    if (browserResult?.status === "failed") {
+      blockers.push(`browser verification failed when warranted: ${browserResult.reason}`);
+    } else if (browserResult?.status !== "performed") {
+      blockers.push(
+        browserResult?.status === "skipped"
+          ? `browser verification was skipped when warranted: ${browserResult.reason}`
+          : "browser verification not performed when warranted — resolve before PR",
+      );
+    }
   }
 
   return {
@@ -135,18 +162,30 @@ export async function previewPr(record: WorkflowRecord): Promise<PrPreview> {
 /**
  * Create a PR. Requires explicit authorization: record.config.prAuthorized must be true
  * (set only by `haqi pr --yes` or interactive confirmation). Throws otherwise.
- * The caller (cli) is responsible for clearing prAuthorized afterwards.
+ * Authorization is CONSUMED synchronously at entry (set false before any await),
+ * so concurrent or repeat calls with the same record fail. The caller (cli)
+ * still clears it in `finally` when persisting state — that is now a no-op.
  */
 export async function createPr(record: WorkflowRecord): Promise<{ url: string; preview: PrPreview }> {
-  if (record.config?.prAuthorized !== true) {
+  if (!record.config?.prAuthorized) {
     throw new Error("PR creation is not authorized for this workflow. Run `haqi pr` to preview, then `haqi pr --yes` to authorize.");
   }
+  record.config.prAuthorized = false;
   // Re-verify immediately before pushing: the tree/branch may have changed since preview.
   const preview = await previewPr(record);
   if (!preview.ready) throw new Error(`Not ready to create PR: ${preview.blockers.join("; ")}`);
   const cwd = record.targetCwd;
-  const push = await git(cwd, ["push", "-u", "origin", `HEAD:refs/heads/${preview.branch}`]);
+  // Pin the exact commit that was previewed: push by SHA (never symbolic HEAD)
+  // and re-verify HEAD has not moved before pushing and again before `gh`.
+  const headRes = await git(cwd, ["rev-parse", "HEAD"]);
+  const headSha = headRes.ok ? headRes.out : "";
+  if (!headSha) throw new Error("could not resolve HEAD during PR creation; re-run preview");
+  const recheck = await git(cwd, ["rev-parse", "HEAD"]);
+  if (!recheck.ok || recheck.out !== headSha) throw new Error("HEAD moved during PR creation; re-run preview");
+  const push = await git(cwd, ["push", "-u", "origin", `${headSha}:refs/heads/${preview.branch}`]);
   if (!push.ok) throw new Error(`git push failed: ${push.out}`);
+  const headAfterPush = await git(cwd, ["rev-parse", "HEAD"]);
+  if (!headAfterPush.ok || headAfterPush.out !== headSha) throw new Error("HEAD moved during PR creation; re-run preview");
   mkdirSync(PATHS.logsDir, { recursive: true });
   const safeId = record.id.replace(/[^A-Za-z0-9_-]/g, "_");
   const bodyFile = join(PATHS.logsDir, `${safeId}-pr-body.md`);

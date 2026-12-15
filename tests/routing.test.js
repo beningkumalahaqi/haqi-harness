@@ -1,6 +1,16 @@
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { classifyTask } from "../dist/router.js";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// Isolation (like workflow.test.js): HAQI_HOME must be set before any dist
+// import is evaluated, so PATHS/state/logs/.pi-agent resolve to a temp dir.
+const haqiHome = mkdtempSync(join(tmpdir(), "haqi-routing-home-"));
+process.env.HAQI_HOME = haqiHome;
+after(() => rmSync(haqiHome, { recursive: true, force: true }));
+
+const { classifyTask } = await import("../dist/router.js");
 
 test("small trivial fix routes to karpathy", () => {
   const d = classifyTask("Fix a typo in the README and adjust button color");
@@ -107,6 +117,19 @@ test("high-risk task routes cautiously (never karpathy unless explicit)", () => 
   assert.equal(explicit.risk, "high");
 });
 
+// One isolated test per high-risk keyword class: each task is otherwise
+// strictly karpathy-shaped, so only the risk escalation can route it to matt.
+for (const keyword of ["payment", "security", "login", "secret", "token"]) {
+  test(`high-risk keyword "${keyword}" escalates a karpathy-shaped task to matt`, () => {
+    const d = classifyTask(`Fix a typo in the ${keyword} label`);
+    assert.equal(d.risk, "high");
+    assert.ok(d.scores.karpathy > d.scores.matt && d.scores.karpathy > d.scores.pstack, "task must be karpathy-shaped before escalation");
+    assert.equal(d.classification, "trivial");
+    assert.equal(d.explicit, false);
+    assert.equal(d.agent, "matt");
+  });
+}
+
 test("structured decision fields are populated", () => {
   const d = classifyTask("Implement backend API endpoint for invoices with regression tests");
   assert.equal(d.selectedSpecialist, d.agent);
@@ -126,8 +149,10 @@ test("main routes to exactly one specialist (never all three)", () => {
     "Use Matt for this feature",
   ]) {
     const d = classifyTask(task);
+    assert.equal(Array.isArray(d.agent), false, "agent must be a single specialist id, not a fan-out list");
     assert.ok(["karpathy", "matt", "pstack"].includes(d.agent));
-    assert.equal(typeof d.agent, "string"); // single-valued, not a fan-out list
+    assert.equal(d.agent, d.selectedSpecialist);
+    assert.deepEqual(Object.keys(d.scores).sort(), ["karpathy", "matt", "pstack"]);
   }
 });
 
@@ -213,9 +238,13 @@ test("no karpathy veto: strictly-top karpathy wins despite pstack >= 3; ties go 
   assert.ok(d.scores.karpathy > d.scores.pstack);
 
   const tie = classifyTask("large typo");
+  assert.deepEqual(tie.scores, { karpathy: 3, matt: 0, pstack: 3 });
   assert.equal(tie.agent, "matt");
   assert.equal(tie.ambiguous, true);
   assert.equal(tie.clarificationNeeded, true);
+  // Strict-> classification: a karpathy==pstack tie is neither trivial nor complex.
+  assert.equal(tie.classification, "normal");
+  assert.equal(tie.complexity, "medium");
 });
 
 test("single weak signal (just) and long-task bonus alone never route away from matt", () => {
@@ -228,6 +257,27 @@ test("single weak signal (just) and long-task bonus alone never route away from 
   const d2 = classifyTask(longTask);
   assert.equal(d2.agent, "matt");
   assert.equal(d2.clarificationNeeded, true);
+  // Length bonus is not applied when pstack has no signal score (audit fix 6);
+  // baseTotal is insufficient, so the conservative matt default stands.
+  assert.equal(d2.scores.pstack, 0);
+  assert.equal(d2.classification, "normal");
+});
+
+test("length bonus is the decisive tie-breaker when a pstack signal already exists", () => {
+  // Base scores tie karpathy==pstack==3 ("typo" vs "large"); neutral padding
+  // pushes length >400, so the +1 length bonus must break the tie toward
+  // pstack. Deleting the bonus would fall back to the matt tie default.
+  const pad = " lorem ipsum dolor sit amet consectetur adipiscing elit".repeat(10);
+  const task = "large typo" + pad;
+  assert.ok(task.length > 400);
+  const d = classifyTask(task);
+  assert.deepEqual(d.scores, { karpathy: 3, matt: 0, pstack: 4 });
+  assert.equal(d.scores.pstack, d.scores.karpathy + 1);
+  assert.equal(d.agent, "pstack");
+  assert.equal(d.ambiguous, false);
+  assert.equal(d.clarificationNeeded, false);
+  assert.equal(d.classification, "complex");
+  assert.equal(d.complexity, "high");
 });
 
 test("HIGH_RISK_RE: bounded auth and credential/data terms", () => {
@@ -283,4 +333,106 @@ test("rename is only a karpathy signal for label/text/button/file context", () =
   const apiField = classifyTask("Rename userProfile API field");
   assert.equal(apiField.agent, "matt");
   assert.ok(apiField.scores.matt > apiField.scores.karpathy);
+});
+
+// --- adversarial audit round 2 fixes ---
+
+test("fix 1: avoid/refrain-from negate explicit; long-range clause negation; idioms do not negate", () => {
+  const avoid = classifyTask("avoid using pstack, fix typo");
+  assert.equal(avoid.agent, "karpathy");
+  assert.equal(avoid.explicit, false);
+
+  const refrain = classifyTask("refrain from using pstack, fix typo");
+  assert.equal(refrain.agent, "karpathy");
+  assert.equal(refrain.explicit, false);
+
+  const longNeg = classifyTask("do not under any circumstances whatsoever use pstack to fix typo");
+  assert.equal(longNeg.explicit, false);
+  assert.notEqual(longNeg.agent, "pstack");
+  assert.equal(classifyTask("do not under any circumstances whatsoever use pstack, fix typo").agent, "karpathy");
+
+  assert.equal(classifyTask("never mind, use pstack to fix typo").agent, "pstack");
+  assert.equal(classifyTask("never mind use pstack to fix typo").explicit, true);
+  assert.equal(classifyTask("without doubt, use pstack to fix typo").agent, "pstack");
+  const notOnly = classifyTask("not only use pstack to fix typo");
+  assert.equal(notOnly.agent, "pstack");
+  assert.equal(notOnly.explicit, true);
+});
+
+test("fix 2: quoted specialist mentions are not explicit", () => {
+  for (const task of [
+    "'use pstack' is quoted in the ticket; fix typo",
+    '"use pstack" is quoted in the ticket; fix typo',
+    "`use pstack` is quoted in the ticket; fix typo",
+  ]) {
+    const d = classifyTask(task);
+    assert.equal(d.agent, "karpathy", task);
+    assert.equal(d.explicit, false, task);
+  }
+});
+
+test("fix 3: negated signals in a clause do not score", () => {
+  const d1 = classifyTask("no need for comprehensive redesign, fix typo");
+  assert.equal(d1.agent, "karpathy");
+  assert.equal(d1.classification, "trivial");
+  assert.equal(d1.scores.pstack, 0);
+
+  const d2 = classifyTask("fix typo, not the entire comprehensive redesign");
+  assert.equal(d2.agent, "karpathy");
+  assert.equal(d2.scores.pstack, 0);
+
+  // Positive control: same signals without negation still route to pstack.
+  assert.equal(classifyTask("comprehensive redesign of entire system").agent, "pstack");
+});
+
+test("fix 4: bounded stems reject colorado/iconic/minority/bigot/largely/redesignate", () => {
+  assert.equal(classifyTask("implement backend API for colorado travel database").agent, "matt");
+  assert.equal(classifyTask("implement iconic feature").agent, "matt");
+  assert.equal(classifyTask("fix minority representation bug in API endpoint").agent, "matt");
+  assert.equal(classifyTask("remove the bigot insult, fix typo").agent, "karpathy");
+  assert.equal(classifyTask("largely a typo fix").agent, "karpathy");
+  assert.equal(classifyTask("redesignate the label, fix typo").agent, "karpathy");
+
+  // Positive controls: bounded forms still signal.
+  assert.equal(classifyTask("fix icon color").agent, "karpathy");
+  assert.equal(classifyTask("minor typo fix").agent, "karpathy");
+  assert.equal(classifyTask("big migration").agent, "pstack");
+  assert.equal(classifyTask("redesigning services and migrating the platform").agent, "pstack");
+});
+
+test("fix 5: zero-width chars stripped, homoglyphs mapped, underscores split", () => {
+  assert.equal(classifyTask("fix t\u200Bypo").agent, "karpathy");
+  assert.equal(classifyTask("fix t\u200Cypo").agent, "karpathy");
+  assert.equal(classifyTask("fix_typo_in_readme").agent, "karpathy");
+
+  const homoglyph = classifyTask("use pst\u0430ck to fix typo");
+  assert.equal(homoglyph.agent, "pstack");
+  assert.equal(homoglyph.explicit, true);
+  assert.equal(classifyTask("fix typ\u043E").agent, "karpathy");
+});
+
+test("fix 6: length bonus requires existing pstack signal (never flips alone)", () => {
+  const longTypo = "fix typo " + "neutral word ".repeat(40);
+  assert.ok(longTypo.length > 400);
+  const d = classifyTask(longTypo);
+  assert.equal(d.agent, "karpathy");
+  assert.equal(d.scores.pstack, 0);
+});
+
+test("fix 7: explicit mention alone needs no clarification", () => {
+  const d = classifyTask("use pstack");
+  assert.equal(d.agent, "pstack");
+  assert.equal(d.explicit, true);
+  assert.equal(d.clarificationNeeded, false);
+  assert.equal(classifyTask("", "pstack").clarificationNeeded, false);
+});
+
+test("fix 8: possessive 'using <specialist>'s' is not explicit (other forms unaffected)", () => {
+  const d = classifyTask("using karpathy's approach, redesign the entire comprehensive system");
+  assert.equal(d.agent, "pstack");
+  assert.equal(d.explicit, false);
+
+  assert.equal(classifyTask("using karpathy to fix typo").agent, "karpathy");
+  assert.equal(classifyTask("using karpathy to fix typo").explicit, true);
+  assert.equal(classifyTask("use karpathy's approach to fix typo").explicit, true);
 });

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, statSync } from "node:fs";
 import { constants as OS_CONSTANTS } from "node:os";
 import { createInterface } from "node:readline";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { AGENTS, SPECIALISTS, type AgentId, type SpecialistId } from "./agents.js";
 import { agentBrowserVerifier, noBrowserVerifier } from "./browser.js";
 import { HarnessLogger } from "./logger.js";
@@ -31,6 +31,17 @@ interface Flags {
   allowE2e: boolean;
   yes: boolean;
   dryRun: boolean;
+  reverify: boolean;
+  force: boolean;
+  // Explicit-presence markers (value alone cannot distinguish `--x=false` from absent).
+  agentSeen?: boolean;
+  cwdSeen?: boolean;
+  modelSeen?: boolean;
+  browserSeen?: boolean;
+  allowE2eSeen?: boolean;
+  yesSeen?: boolean;
+  dryRunSeen?: boolean;
+  forceSeen?: boolean;
 }
 
 /** CLI usage error: reported cleanly and exits 2 (vs 1 for runtime failures). */
@@ -93,10 +104,10 @@ function assertNoPositionals(command: string, flags: Flags, usage?: string): voi
 }
 
 function parseFlags(args: string[]): Flags {
-  const f: Flags = { positional: [], mock: false, noApprovePlan: false, allowE2e: false, yes: false, dryRun: false };
+  const f: Flags = { positional: [], mock: false, noApprovePlan: false, allowE2e: false, yes: false, dryRun: false, reverify: false, force: false };
   let afterSeparator = false;
   for (let i = 0; i < args.length; i++) {
-    const a = args[i];
+    const a = args[i] as string;
     if (afterSeparator) {
       f.positional.push(a);
       continue;
@@ -105,12 +116,12 @@ function parseFlags(args: string[]): Flags {
       afterSeparator = true;
       continue;
     }
-    if (a === "--agent") { f.agent = parseSpecialist(valueAfter(args, i, a)); i++; }
-    else if (a.startsWith("--agent=")) f.agent = parseSpecialist(a.slice(8));
-    else if (a === "--cwd") { f.cwd = valueAfter(args, i, a); i++; }
-    else if (a.startsWith("--cwd=")) f.cwd = inlineValue(a, "--cwd=", "--cwd");
-    else if (a === "--model") { f.model = valueAfter(args, i, a); i++; }
-    else if (a.startsWith("--model=")) f.model = inlineValue(a, "--model=", "--model");
+    if (a === "--agent") { f.agent = parseSpecialist(valueAfter(args, i, a)); f.agentSeen = true; i++; }
+    else if (a.startsWith("--agent=")) { f.agent = parseSpecialist(a.slice(8)); f.agentSeen = true; }
+    else if (a === "--cwd") { f.cwd = valueAfter(args, i, a); f.cwdSeen = true; i++; }
+    else if (a.startsWith("--cwd=")) { f.cwd = inlineValue(a, "--cwd=", "--cwd"); f.cwdSeen = true; }
+    else if (a === "--model") { f.model = valueAfter(args, i, a); f.modelSeen = true; i++; }
+    else if (a.startsWith("--model=")) { f.model = inlineValue(a, "--model=", "--model"); f.modelSeen = true; }
     else if (a === "--mock") f.mock = true;
     else if (a.startsWith("--mock=")) f.mock = boolFlagValue(a, "--mock");
     // --approve-plan / --no-approve-plan: single tri-state field, last flag on the line wins.
@@ -118,16 +129,20 @@ function parseFlags(args: string[]): Flags {
     else if (a.startsWith("--approve-plan=")) { f.approvePlan = boolFlagValue(a, "--approve-plan"); f.noApprovePlan = !f.approvePlan; }
     else if (a === "--no-approve-plan") { f.approvePlan = false; f.noApprovePlan = true; }
     else if (a.startsWith("--no-approve-plan=")) { f.noApprovePlan = boolFlagValue(a, "--no-approve-plan"); f.approvePlan = !f.noApprovePlan; }
-    else if (a === "--browser") f.browser = true;
-    else if (a.startsWith("--browser=")) f.browser = boolFlagValue(a, "--browser");
-    else if (a === "--no-browser") f.browser = false;
-    else if (a.startsWith("--no-browser=")) f.browser = !boolFlagValue(a, "--no-browser");
-    else if (a === "--allow-e2e") f.allowE2e = true;
-    else if (a.startsWith("--allow-e2e=")) f.allowE2e = boolFlagValue(a, "--allow-e2e");
-    else if (a === "--yes" || a === "-y") f.yes = true;
-    else if (a.startsWith("--yes=")) f.yes = boolFlagValue(a, "--yes");
-    else if (a === "--dry-run") f.dryRun = true;
-    else if (a.startsWith("--dry-run=")) f.dryRun = boolFlagValue(a, "--dry-run");
+    else if (a === "--browser") { f.browser = true; f.browserSeen = true; }
+    else if (a.startsWith("--browser=")) { f.browser = boolFlagValue(a, "--browser"); f.browserSeen = true; }
+    else if (a === "--no-browser") { f.browser = false; f.browserSeen = true; }
+    else if (a.startsWith("--no-browser=")) { f.browser = !boolFlagValue(a, "--no-browser"); f.browserSeen = true; }
+    else if (a === "--allow-e2e") { f.allowE2e = true; f.allowE2eSeen = true; }
+    else if (a.startsWith("--allow-e2e=")) { f.allowE2e = boolFlagValue(a, "--allow-e2e"); f.allowE2eSeen = true; }
+    else if (a === "--yes" || a === "-y") { f.yes = true; f.yesSeen = true; }
+    else if (a.startsWith("--yes=")) { f.yes = boolFlagValue(a, "--yes"); f.yesSeen = true; }
+    else if (a === "--dry-run") { f.dryRun = true; f.dryRunSeen = true; }
+    else if (a.startsWith("--dry-run=")) { f.dryRun = boolFlagValue(a, "--dry-run"); f.dryRunSeen = true; }
+    else if (a === "--reverify") f.reverify = true;
+    else if (a.startsWith("--reverify=")) f.reverify = boolFlagValue(a, "--reverify");
+    else if (a === "--force") { f.force = true; f.forceSeen = true; }
+    else if (a.startsWith("--force=")) { f.force = boolFlagValue(a, "--force"); f.forceSeen = true; }
     else if (a.length > 1 && a.startsWith("-")) throw new UsageError(`Unknown flag: ${a} (boolean flags accept =true/=false; for a task starting with -, use -- <task>)`);
     else f.positional.push(a);
   }
@@ -163,28 +178,89 @@ function printRecord(record: WorkflowRecord | null): void {
   console.log(formatReview(record));
 }
 
-async function cmdRun(task: string, flags: Flags): Promise<void> {
-  if (!task.trim()) throw new UsageError('Usage: haqi run "<task>" [--agent karpathy|matt|pstack] [--cwd <dir>] [--mock] (for a task starting with -, use -- <task>)');
+/** Failed verification at the manual-review gate: any failed check, or browser verification failed. */
+function hasFailedVerification(record: WorkflowRecord): boolean {
+  return record.state === "awaiting_manual_review"
+    && (record.checks.some((c) => c.status === "failed") || record.browser?.status === "failed");
+}
+
+const TERMINAL_STATES: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
+
+/** `--force` pre-step: archive a non-terminal persisted workflow so a fresh run can start. Returns the archive path. */
+function archiveExistingWorkflow(): string | null {
+  const existing = loadWorkflow();
+  if (!existing || TERMINAL_STATES.has(existing.state)) return null;
+  const archivePath = join(PATHS.stateDir, `workflow-${existing.id}.archived.json`);
+  renameSync(PATHS.workflowState, archivePath);
+  console.log(`--force: archived existing workflow ${existing.id} (${existing.state}) to ${archivePath}`);
+  return archivePath;
+}
+
+/** Nearest ancestor (within the git root) containing package.json, else null. */
+function packageRootAbove(dir: string): string | null {
+  let cur = dir;
+  for (;;) {
+    if (existsSync(join(cur, "package.json"))) return cur;
+    if (existsSync(join(cur, ".git"))) return null;
+    const parent = dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+function warnIfSubdirWithoutPackageJson(targetCwd: string): void {
+  if (existsSync(join(targetCwd, "package.json"))) return;
+  const root = packageRootAbove(targetCwd);
+  if (root) console.log(`warning: no package.json in ${targetCwd}; checks will be discovered at ${root}`);
+}
+
+function assertResumeFlagsSupported(flags: Flags): void {
+  const unsupported: string[] = [];
+  if (flags.agentSeen) unsupported.push("--agent");
+  if (flags.cwdSeen) unsupported.push("--cwd");
+  if (flags.modelSeen) unsupported.push("--model");
+  if (flags.browserSeen) unsupported.push("--browser/--no-browser");
+  if (flags.allowE2eSeen) unsupported.push("--allow-e2e");
+  if (flags.yesSeen) unsupported.push("--yes");
+  if (flags.dryRunSeen) unsupported.push("--dry-run");
+  if (flags.forceSeen) unsupported.push("--force");
+  if (unsupported.length) {
+    throw new UsageError(
+      `Usage: haqi resume [--approve-plan|--no-approve-plan] [--reverify] [--mock] (unsupported flag(s) for resume: ${unsupported.join(", ")}; resume uses the workflow's stored agent/cwd/model/browser settings)`,
+    );
+  }
+}
+
+async function cmdRun(task: string, flags: Flags): Promise<WorkflowRecord> {
+  if (!task.trim()) throw new UsageError('Usage: haqi run "<task>" [--agent karpathy|matt|pstack] [--cwd <dir>] [--mock] [--force] (for a task starting with -, use -- <task>)');
+  const opts = runOptions(flags);
+  if (flags.force) archiveExistingWorkflow();
+  warnIfSubdirWithoutPackageJson(opts.targetCwd);
   const controller = makeController(flags);
-  const record = await controller.start(task, runOptions(flags));
+  const record = await controller.start(task, opts);
   console.log(`\nRouted to ${record.agent} — ${record.routeReason}`);
   printRecord(record);
   if (record.state === "awaiting_plan_approval") console.log("\nPaused for plan approval: `haqi resume --approve-plan` to implement.");
+  return record;
 }
 
 async function cmdPlan(task: string, flags: Flags): Promise<void> {
   if (!task.trim()) throw new UsageError('Usage: haqi plan "<task>" (for a task starting with -, use -- <task>)');
+  const opts = runOptions(flags, "plan");
+  warnIfSubdirWithoutPackageJson(opts.targetCwd);
   const controller = makeController(flags);
-  const record = await controller.planOnly(task, runOptions(flags, "plan"));
+  const record = await controller.planOnly(task, opts);
   console.log(`\nRouted to ${record.agent} — ${record.routeReason}\n`);
   printRecord(record);
 }
 
-async function cmdResume(flags: Flags): Promise<void> {
-  assertNoPositionals("resume", flags, "Usage: haqi resume [--approve-plan|--no-approve-plan]");
+async function cmdResume(flags: Flags): Promise<WorkflowRecord> {
+  assertNoPositionals("resume", flags, "Usage: haqi resume [--approve-plan|--no-approve-plan] [--reverify] [--mock]");
+  assertResumeFlagsSupported(flags);
   const controller = makeController(flags);
-  const record = await controller.resume({ approvePlan: flags.approvePlan });
+  const record = await controller.resume({ approvePlan: flags.approvePlan, reverify: flags.reverify });
   printRecord(record);
+  return record;
 }
 
 /** Single-line, truncated branch for display; raw git fatal text becomes "(not a git repo)". */
@@ -227,13 +303,15 @@ async function cmdPr(flags: Flags): Promise<void> {
   console.log(`  files: ${preview.changedFiles.join(", ") || "(none)"}`);
   const diffstat = cleanDiffstat(preview.diffstat);
   if (diffstat) console.log(diffstat);
-  // --dry-run always prints its message, even when blockers exist.
+  if (preview.blockers.length) {
+    console.log(`  BLOCKERS: ${preview.blockers.join("; ")}`);
+  }
+  // --dry-run preview always exits 0, but blockers above are still shown.
   if (flags.dryRun) {
     console.log("\n--dry-run: no PR created.");
     return;
   }
   if (preview.blockers.length) {
-    console.log(`  BLOCKERS: ${preview.blockers.join("; ")}`);
     if (flags.yes) throw new Error("Cannot create PR until blockers are resolved.");
     return;
   }
@@ -351,7 +429,7 @@ async function cmdDoctor(flags: Flags): Promise<void> {
   } catch {
     console.log("  pi binary:       not found on PATH (SDK runs still work via npm dependency)");
   }
-  console.log(`  runtime mode:    ${flags.mock || process.env.HAQI_RUNTIME === "mock" ? "mock" : "pi-sdk"}  model: ${flags.model ?? process.env.HAQI_MODEL ?? "(first available)"}`);
+  console.log(`  runtime mode:    ${flags.mock || process.env.HAQI_MOCK === "1" || process.env.HAQI_RUNTIME === "mock" ? "mock" : "pi-sdk"}  model: ${flags.model ?? process.env.HAQI_MODEL ?? "(first available)"}`);
 }
 
 /** Layer flags parsed from one interactive line over the `start` flags. approvePlan is tri-state: an explicit inner value (incl. false from --no-approve-plan) wins over base. */
@@ -371,12 +449,23 @@ function mergeFlags(base: Flags, parsed: Flags): Flags {
     agent: parsed.agent ?? base.agent,
     cwd: parsed.cwd ?? base.cwd,
     model: parsed.model ?? base.model,
+    reverify: base.reverify || parsed.reverify,
+    force: base.force || parsed.force,
+    // Presence markers describe only the inner line, so start-level defaults never trip resume rejection.
+    agentSeen: parsed.agentSeen ?? false,
+    cwdSeen: parsed.cwdSeen ?? false,
+    modelSeen: parsed.modelSeen ?? false,
+    browserSeen: parsed.browserSeen ?? false,
+    allowE2eSeen: parsed.allowE2eSeen ?? false,
+    yesSeen: parsed.yesSeen ?? false,
+    dryRunSeen: parsed.dryRunSeen ?? false,
+    forceSeen: parsed.forceSeen ?? false,
   };
 }
 
-/** Flags for an interactive `resume ...` line: parse its tokens (exact-token --approve-plan), layered over the `start` flags. */
+/** Flags for an interactive `resume ...` line: parse its tokens, layered over `start` flags, minus start agent/cwd. */
 function resumeFlags(base: Flags, args: string[]): Flags {
-  return { ...mergeFlags(base, parseFlags(args)), positional: [] };
+  return { ...mergeFlags(base, parseFlags(args)), positional: [], agent: undefined, cwd: undefined };
 }
 
 async function cmdStart(flags: Flags): Promise<void> {
@@ -448,7 +537,7 @@ Commands:
   haqi start                          Interactive loop
   haqi run "<task>" [flags]           Route + implement behind workflow gates (stops at manual review)
   haqi plan "<task>" [flags]          Investigate + plan only (no implementation)
-  haqi resume [--approve-plan]        Resume paused workflow (plan approval / interrupted)
+  haqi resume [--approve-plan] [--reverify] [--mock]  Resume paused workflow (plan approval / interrupted)
   haqi status                         Show active workflow + state
   haqi review                         Show changes/checks awaiting manual review
   haqi pr [--yes|--dry-run]           Preview PR; --yes explicitly authorizes push + PR creation
@@ -460,7 +549,7 @@ Commands:
   haqi --version                      Print version
 
 Flags: --agent <id>  --cwd <dir>  --model provider/id  --mock  --approve-plan/--no-approve-plan
-       --browser/--no-browser  --allow-e2e (never needed for normal runs)
+       --browser/--no-browser  --allow-e2e (never needed for normal runs)  --reverify (resume)  --force (run: archive active workflow)
        Boolean flags accept =true/=false (e.g. --mock=false); --approve-plan/--no-approve-plan last one wins.
        A task starting with - : haqi run -- <task>. Global flags go after the command (haqi run --mock "<task>").
 
@@ -501,7 +590,7 @@ async function main(): Promise<void> {
     // Pi passthrough: only extract haqi's own flags, and only before the first `--`;
     // everything from `--` on is passed to pi verbatim.
     // --agent is validated (against AGENTS keys incl. main) before any spawn; invalid/missing -> exit 2.
-    const flags: Flags = { positional: [], mock: false, noApprovePlan: false, allowE2e: false, yes: false, dryRun: false };
+    const flags: Flags = { positional: [], mock: false, noApprovePlan: false, allowE2e: false, yes: false, dryRun: false, reverify: false, force: false };
     const passthrough: string[] = [];
     let piAgent: AgentId = "main";
     let afterSeparator = false;
@@ -561,15 +650,25 @@ async function main(): Promise<void> {
     case "start":
       await cmdStart(flags);
       break;
-    case "run":
-      await cmdRun(flags.positional.join(" "), flags);
+    case "run": {
+      const record = await cmdRun(flags.positional.join(" "), flags);
+      if (hasFailedVerification(record)) {
+        console.log("\nExiting nonzero (1) due to failed verification.");
+        process.exitCode = 1;
+      }
       break;
+    }
     case "plan":
       await cmdPlan(flags.positional.join(" "), flags);
       break;
-    case "resume":
-      await cmdResume(flags);
+    case "resume": {
+      const record = await cmdResume(flags);
+      if (hasFailedVerification(record)) {
+        console.log("\nExiting nonzero (1) due to failed verification.");
+        process.exitCode = 1;
+      }
       break;
+    }
     case "status":
     case "review":
       assertNoPositionals(command, flags, `Usage: haqi ${command}`);

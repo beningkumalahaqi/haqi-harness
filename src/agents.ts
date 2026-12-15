@@ -99,6 +99,7 @@ export const AGENTS: Record<AgentId, AgentDef> = {
 export const SPECIALISTS: SpecialistId[] = ["pstack", "matt", "karpathy"];
 
 export function getAgent(id: string): AgentDef {
+  if (!Object.hasOwn(AGENTS, id)) throw new Error(`Unknown agent "${id}". Known: ${Object.keys(AGENTS).join(", ")}`);
   const def = AGENTS[id as AgentId];
   if (!def) throw new Error(`Unknown agent "${id}". Known: ${Object.keys(AGENTS).join(", ")}`);
   return def;

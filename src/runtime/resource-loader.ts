@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, realpathSync, statSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { createExtensionRuntime, type ResourceLoader, type Skill } from "@earendil-works/pi-coding-agent";
@@ -14,18 +14,63 @@ function isSameOrAncestor(dir: string, boundary: string): boolean {
   return boundary.startsWith(prefix);
 }
 
+/** Canonical path via realpath when possible; falls back to lexical resolve. */
+function canonical(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+function isSameOrInside(child: string, parent: string): boolean {
+  if (child === parent) return true;
+  const prefix = parent.endsWith(sep) ? parent : parent + sep;
+  return child.startsWith(prefix);
+}
+
+function safeStat(p: string): Stats | null {
+  try {
+    return statSync(p);
+  } catch {
+    return null;
+  }
+}
+
+/** Read at most `maxBytes` from a regular file; null on any error (e.g. EACCES). */
+function readBounded(file: string, maxBytes = 64 * 1024): string | null {
+  let fd: number | undefined;
+  try {
+    fd = openSync(file, "r");
+    const buf = Buffer.alloc(maxBytes);
+    const bytes = readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, bytes).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 /**
  * Walk boundary: never read context files from the home directory or any
  * directory above it, and never from (or above, when starting inside) the
  * isolated agent dir.
  */
 function isContextWalkBoundary(dir: string): boolean {
-  const home = resolve(homedir());
+  const canonicalDir = canonical(dir);
+  const home = canonical(homedir());
   // At or above ~: stop before reading ~/AGENTS.md etc. (global-context leak).
-  if (isSameOrAncestor(dir, home)) return true;
-  const agentDir = resolve(PATHS.agentDir);
+  if (isSameOrAncestor(canonicalDir, home)) return true;
+  const agentDir = canonical(PATHS.agentDir);
   // At or inside the isolated agent dir: never read its context files.
-  if (dir === agentDir || dir.startsWith(agentDir.endsWith(sep) ? agentDir : agentDir + sep)) return true;
+  if (isSameOrInside(canonicalDir, agentDir)) return true;
   return false;
 }
 
@@ -39,24 +84,58 @@ function isContextWalkBoundary(dir: string): boolean {
  * never ascends into/above the home directory or the isolated agent dir.
  */
 export function loadTargetContextFiles(targetCwd: string, maxFiles = 3, maxChars = 20_000): Array<{ path: string; content: string }> {
-  const out: Array<{ path: string; content: string }> = [];
-  let dir = resolve(targetCwd);
-  while (out.length < maxFiles) {
-    if (isContextWalkBoundary(dir)) break;
+  const collected: Array<{ path: string; content: string; depth: number }> = [];
+  const home = canonical(homedir());
+  const agentDir = canonical(PATHS.agentDir);
+  // Canonical start so a symlinked target (e.g. into agentDir or ~) is
+  // boundary-checked at its real location, not its textual one.
+  let dir = canonical(targetCwd);
+  let depth = 0;
+  // True only when a meaningful boundary stopped the walk: a .git repo
+  // root, the home directory itself, or the agentDir subtree. Reaching the
+  // filesystem root (which is merely an ancestor of ~) does NOT count.
+  let foundBoundary = false;
+  let reachedRootWithoutBoundary = false;
+  while (collected.length < maxFiles) {
+    if (isContextWalkBoundary(dir)) {
+      foundBoundary = dir === home || isSameOrInside(dir, agentDir);
+      // A strict ancestor of ~ (only possible at/near "/") stopped the walk
+      // without a meaningful boundary: treat like reaching the root.
+      if (!foundBoundary) reachedRootWithoutBoundary = true;
+      break;
+    }
     for (const name of ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"]) {
       const p = join(dir, name);
-      if (existsSync(p)) {
-        out.push({ path: p, content: readFileSync(p, "utf8").slice(0, maxChars) });
-        break;
-      }
+      const st = safeStat(p);
+      // Regular files only: directories/FIFOs named AGENTS.md are skipped
+      // (statSync on them does not block; openSync on a FIFO would).
+      if (!st || !st.isFile()) continue;
+      const realFile = canonical(p);
+      // The file must really live in the directory being scanned.
+      // Symlinks escaping it (into agentDir, ~, elsewhere) are skipped.
+      if (dirname(realFile) !== dir) continue;
+      if (isSameOrInside(realFile, agentDir)) continue;
+      const content = readBounded(realFile);
+      if (content === null) continue;
+      collected.push({ path: p, content: content.slice(0, maxChars), depth });
+      break;
     }
     // Include the git repo root, then stop ascending past the repo boundary.
-    if (existsSync(join(dir, ".git"))) break;
+    // `.git` may be a directory (normal clone) or a file (worktree/submodule).
+    if (existsSync(join(dir, ".git"))) {
+      foundBoundary = true;
+      break;
+    }
     const parent = dirname(dir);
-    if (parent === dir) break;
+    if (parent === dir) {
+      reachedRootWithoutBoundary = !foundBoundary;
+      break;
+    }
     dir = parent;
+    depth++;
   }
-  return out;
+  const kept = reachedRootWithoutBoundary && !foundBoundary ? collected.filter((f) => f.depth === 0) : collected;
+  return kept.map((f) => ({ path: f.path, content: f.content }));
 }
 
 const PHASE_INSTRUCTIONS: Record<Phase, string> = {

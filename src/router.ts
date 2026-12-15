@@ -18,30 +18,30 @@ export interface RouteDecision {
 }
 
 const KARPATHY_SIGNALS: Array<[RegExp, number, string]> = [
-  [/\b(?:typo\w*|one[- ]line|single\s+line\w*|tiny|(?<!non-)trivial\w*|quick\s+fix\w*|small\s+fix\w*|minor\w*)\b/i, 3, "small/trivial scope"],
-  [/\b(?:icon\w*|spacing|margin\w*|padding|css|color\w*|colour\w*|label\s+text\w*|wording)\b/i, 3, "cosmetic/small UI tweak"],
+  [/\b(?:typo\w*|one[- ]line|single\s+line\w*|tiny|(?<!non-)trivial\w*|quick\s+fix\w*|small\s+fix\w*|minor)\b/i, 3, "small/trivial scope"],
+  [/\b(?:icons?|spacing|margins?|padding|css|colou?rs?|label\s+text\w*|wording)\b/i, 3, "cosmetic/small UI tweak"],
   // Bare "rename" is not a cosmetic signal; only a rename of label/text/button/file/docs is.
   [/\brename\w*\b.{0,40}?\b(?:label|text|button|file|docs?|documentation)\b/i, 3, "rename of label/text/button/file"],
   [/\b(?:simpl\w*|minimi[sz]\w*|minimal\w*|less\s+ceremony|just)\b/i, 1, "minimal ceremony requested"],
   [/\b(?:button\w*|text\s+chang\w*|placeholder\w*)\b/i, 2, "small UI modification"],
-  [/\b(?:obvious(?:\s+cause)?|locali[sz]\w*|small\s+utility|utility\s+function\w*|config\w*\s+chang\w*)\b/i, 2, "localized/obvious cause"],
+  [/\b(?:obvious(?:\s+cause)?|locali[sz]\w*|small\s+utility|utility\s+function\w*|config(?:s|uration)?\s+chang\w*)\b/i, 2, "localized/obvious cause"],
 ];
 
 const PSTACK_SIGNALS: Array<[RegExp, number, string]> = [
-  [/\b(?:larg\w*|big\w*|multi[- ]stage|multi[- ]phase|end[- ]to[- ]end|autonomous\w*|comprehensive\w*)\b/i, 3, "large/multi-stage scope"],
-  [/\b(?:architect\w*|redesign\w*|migrat\w*|replatform\w*|rewrit\w*)\b/i, 3, "architecture/migration work"],
-  [/\b(?:multiple\s+components?|across\s+(?:the|multiple|all)|refactor\w*\s+(?:the\s+)?whole|investigat\w*\s+(?:the\s+)?whole|entire|whole|broad\w*)\b/i, 2, "broad multi-component scope"],
+  [/\b(?:large|big|multi[- ]stage|multi[- ]phase|end[- ]to[- ]end|autonomous\w*|comprehensive\w*)\b/i, 3, "large/multi-stage scope"],
+  [/\b(?:architect(?:ure|ural|ed|ing|s)?|redesign(?:e|ed|ing|s)?|migrat\w*|replatform\w*|rewrit\w*)\b/i, 3, "architecture/migration work"],
+  [/\b(?:multiple\s+components?|across\s+(?:the|multiple|all)|refactor\w*\s+(?:the\s+)?whole|investigat\w*\s+(?:the\s+)?whole|entire|whole|broad(?:ly|en|ened|ening)?)\b/i, 2, "broad multi-component scope"],
   [/(?:\bcomplex\s+(?:bug\w*|investigat\w*|issue\w*)\b|\broot\s+cause\s+across\b|\bsystematic\w*\b)/i, 2, "complex investigation"],
   [/\b(?:playbook\w*|lifecycle|swarm\w*|arena)\b/i, 1, "explicit comprehensive workflow"],
   [/\b(?:spann\w*|full[- ]stack\w*|frontend.*backend.*infra\w*|multiple\s+subsystems?)\b/i, 2, "spans multiple subsystems"],
 ];
 
 const MATT_SIGNALS: Array<[RegExp, number, string]> = [
-  [/\b(?:feature\w*|implement\w*|backend\w*|apis?\b|endpoint\w*|database\w*|db|data\s+flow\w*|business\s+logic\w*)\b/i, 2, "normal feature/backend work"],
+  [/\b(?:features?|implement\w*|backends?|apis?\b|endpoints?|databases?|db|data\s+flow\w*|business\s+logic\w*)\b/i, 2, "normal feature/backend work"],
   [/(?:\btdd\b|\btest\w*[- ](?:driven|first)\b|\btests?\s+first\b|\bregression\s+tests?\b|\bfailing\s+tests?\b)/i, 3, "TDD/regression-test focused"],
-  [/\b(?:bug\s+fix\w*|fix\s+the\s+bug\w*|fix\s+bug\w*|regression\w*|non[- ]trivial\w*)\b/i, 2, "bug fix needing regression tests"],
-  [/\b(?:refactor\w*|restructur\w*|extract\w*)\b/i, 1, "behavior-constrained refactoring"],
-  [/\b(?:add\w*|build\w*|creat\w*|develop\w*).*\b(?:endpoint\w*|service\w*|module\w*|handler\w*|route\w*)\b/i, 2, "API/service implementation"],
+  [/\b(?:bug\s+fix\w*|fix\s+the\s+bug\w*|fix\s+bug\w*|regressions?|non[- ]trivial\w*)\b/i, 2, "bug fix needing regression tests"],
+  [/\b(?:refactor(?:s|ed|ing)?|restructur(?:e|es|ed|ing)?|extract(?:s|ed|ing|ion)?)\b/i, 1, "behavior-constrained refactoring"],
+  [/\b(?:add(?:s|ed|ing)?|build(?:s|ed|ing)?|creat(?:e|es|ed|ing|ion)?|develop(?:s|ed|ing|ment)?)\b.*\b(?:endpoints?|service(?:s|d|ing)?|modules?|handlers?|rout(?:e|es|ed|ing)?)\b/i, 2, "API/service implementation"],
 ];
 
 // Bounded "auth": "authentication"/"authorization"/bare "auth", but not "author".
@@ -59,14 +59,61 @@ const ACCEPTANCE: Record<SpecialistId, string> = {
   pstack: "each phase verifiable; relevant checks green; blast radius assessed; failures reported",
 };
 
-/** Curly quotes/apostrophes and unicode dashes -> ASCII; all whitespace -> single space. */
+const HOMOGLYPHS: Record<string, string> = {
+  "\u0430": "a", "\u0435": "e", "\u043E": "o", "\u0440": "p", "\u0441": "c", "\u0445": "x", "\u0443": "y",
+  "\u043A": "k", "\u043C": "m", "\u043D": "h", "\u0442": "t", "\u0432": "b", "\u0456": "i", "\u0458": "j",
+  "\u0455": "s", "\u04BB": "h",
+  "\u0410": "A", "\u0415": "E", "\u041E": "O", "\u0420": "P", "\u0421": "C", "\u0425": "X", "\u0423": "Y",
+  "\u041A": "K", "\u041C": "M", "\u041D": "H", "\u0422": "T", "\u0412": "B", "\u0406": "I", "\u0408": "J",
+  "\u03B1": "a", "\u03BF": "o", "\u03B5": "e", "\u03B9": "i", "\u03BA": "k", "\u03BD": "v", "\u03C1": "p",
+  "\u03C4": "t", "\u03C5": "u", "\u03C7": "x",
+  "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0397": "H", "\u0399": "I", "\u039A": "K", "\u039C": "M",
+  "\u039D": "N", "\u039F": "O", "\u03A1": "P", "\u03A4": "T", "\u03A5": "Y", "\u03A7": "X", "\u0396": "Z",
+};
+
+/** Zero-width chars removed; Cyrillic/Greek homoglyphs -> Latin; curly quotes/dashes -> ASCII; underscores -> spaces. */
 function normalizeTask(task: string): string {
   return task
+    .replace(/[\u200B-\u200D\u2060\uFEFF]/g, "")
+    .replace(/[^\x00-\x7F]/g, (ch) => HOMOGLYPHS[ch] ?? ch)
+    .replace(/_/g, " ")
     .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'")
     .replace(/[\u201C\u201D\u00AB\u00BB]/g, '"')
     .replace(/[\u2010-\u2015\u2212]/g, "-")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+const EXPLICIT_NEG_RE = /\b(?:never|don'?t|do\s+not|not|without|whether|avoid|refrain\s+from)\b/gi;
+const SIGNAL_NEG_RE = /\b(?:never|don'?t|do\s+not|not|no|without|avoid|refrain\s+from)\b/gi;
+
+/** Start of the clause segment containing index `idx` (delimiters , . ; : ! ?; never before `minBound`). */
+function segmentStart(text: string, idx: number, minBound = 0): number {
+  let start = minBound;
+  for (let i = minBound; i < idx; i++) {
+    if (",.;:!?".includes(text.charAt(i))) start = i + 1;
+  }
+  return start;
+}
+
+/** True if `prefix` contains a negation not part of an idiom ("never mind", "without doubt", "not only"). */
+function hasNonIdiomNegation(prefix: string, re: RegExp): boolean {
+  re.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(prefix)) !== null) {
+    const word = m[0].toLowerCase();
+    const rest = prefix.slice(m.index + m[0].length).toLowerCase();
+    if (word === "never" && /^\s+mind\b/.test(rest)) continue;
+    if (word === "without" && /^\s+doubt\b/.test(rest)) continue;
+    if (word === "not" && /^\s+only\b/.test(rest)) continue;
+    return true;
+  }
+  return false;
+}
+
+/** Strip '...', "..." and `...` spans (apostrophes inside words, e.g. don't / possessives, are not quote delimiters). */
+function stripQuotedSpans(text: string): string {
+  return text.replace(/(?<![A-Za-z0-9])'(?:[^'\n]|'(?=[A-Za-z]))*'(?![A-Za-z0-9])|"[^"\n]*"|`[^`\n]*`/g, " ");
 }
 
 function detectConstraints(input: string): { constraints: string[]; explicitInText?: SpecialistId } {
@@ -75,26 +122,22 @@ function detectConstraints(input: string): { constraints: string[]; explicitInTe
   let explicitInText: SpecialistId | undefined;
 
   // Explicit specialist mentions: use/using, route to, assign (to), let/have <specialist> handle.
-  // A mention preceded (within ~30 chars, since the previous mention) by a negation is ignored.
-  const explicitRe = /\b(?:use|using)\s+(karpathy|matt(?:\s+pocock)?|pstack)\b|\broute\w*\s+(?:(?:this\s+task|this|it|the\s+task)\s+)?to\s+(karpathy|matt(?:\s+pocock)?|pstack)\b|\bassign\w*\s+(?:(?:this\s+task|this|it)\s+)?(?:to\s+)?(karpathy|matt(?:\s+pocock)?|pstack)\b|\b(?:let|have)\s+(karpathy|matt(?:\s+pocock)?|pstack)\s+handle\b/gi;
-  const negRe = /\b(?:never|don'?t|do\s+not|not|without|whether)\b/gi;
+  // Detection runs on a quote-stripped copy so quoted examples never count. A mention is negated
+  // if a negation word appears anywhere earlier in its clause segment (since the last , . ; : ! ?,
+  // and since the previous mention); idiom negations ("never mind" etc.) do not negate. The
+  // `using` form with a possessive name ("using karpathy's approach") is not explicit.
+  const explicitTask = stripQuotedSpans(task);
+  const explicitRe = /\b(use|using)\s+(karpathy|matt(?:\s+pocock)?|pstack)\b|\broute\w*\s+(?:(?:this\s+task|this|it|the\s+task)\s+)?to\s+(karpathy|matt(?:\s+pocock)?|pstack)\b|\bassign\w*\s+(?:(?:this\s+task|this|it)\s+)?(?:to\s+)?(karpathy|matt(?:\s+pocock)?|pstack)\b|\b(?:let|have)\s+(karpathy|matt(?:\s+pocock)?|pstack)\s+handle\b/gi;
   let prevEnd = 0;
-  for (const match of task.matchAll(explicitRe)) {
-    const raw = match[1] ?? match[2] ?? match[3] ?? match[4];
+  for (const match of explicitTask.matchAll(explicitRe)) {
+    const raw = match[2] ?? match[3] ?? match[4] ?? match[5];
     const idx = match.index ?? 0;
     if (raw) {
-      const windowStart = Math.max(prevEnd, idx - 30);
-      const windowText = task.slice(windowStart, idx);
-      negRe.lastIndex = 0;
-      let negated = false;
-      let negMatch: RegExpExecArray | null;
-      while ((negMatch = negRe.exec(windowText)) !== null) {
-        const afterNeg = windowText.slice(negMatch.index + negMatch[0].length);
-        if (/[.!?;:]/.test(afterNeg)) continue; // sentence ended after the negation: it no longer applies
-        negated = true;
-        break;
-      }
-      if (!negated) {
+      const prefix = explicitTask.slice(segmentStart(explicitTask, idx, prevEnd), idx);
+      const negated = hasNonIdiomNegation(prefix, EXPLICIT_NEG_RE);
+      const afterName = explicitTask.slice(idx + match[0].length, idx + match[0].length + 2).toLowerCase();
+      const possessiveUsing = match[1]?.toLowerCase() === "using" && afterName.startsWith("'s");
+      if (!negated && !possessiveUsing) {
         explicitInText = raw.toLowerCase().startsWith("matt") ? "matt" : (raw.toLowerCase() as SpecialistId);
         constraints.push(`explicit:${explicitInText}`);
         break; // exactly one explicit constraint from the text
@@ -134,7 +177,17 @@ export function classifyTask(task: string, explicitAgent?: SpecialistId): RouteD
   const hits: Record<SpecialistId, string[]> = { karpathy: [], matt: [], pstack: [] };
   const apply = (table: Array<[RegExp, number, string]>, agent: SpecialistId) => {
     for (const [re, w, label] of table) {
-      if (re.test(text)) {
+      const globalRe = new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`);
+      let hit = false;
+      for (const m of text.matchAll(globalRe)) {
+        const at = m.index ?? 0;
+        // A hit preceded by a negation in its own clause segment does not count.
+        if (!hasNonIdiomNegation(text.slice(segmentStart(text, at), at), SIGNAL_NEG_RE)) {
+          hit = true;
+          break;
+        }
+      }
+      if (hit) {
         scores[agent] += w;
         hits[agent].push(label);
       }
@@ -145,8 +198,9 @@ export function classifyTask(task: string, explicitAgent?: SpecialistId): RouteD
   apply(PSTACK_SIGNALS, "pstack");
 
   const baseTotal = scores.karpathy + scores.matt + scores.pstack;
-  // Length is only a weak tie-breaker signal; it must never be the sole signal (see insufficient below).
-  if (text.length > 400) {
+  // Length is only a weak tie-breaker signal; it must never be the sole signal (see insufficient below),
+  // and it is applied only when pstack already has signal score, so length alone never flips a tie.
+  if (text.length > 400 && scores.pstack > 0) {
     scores.pstack += 1;
     hits.pstack.push("detailed/multi-part request");
   }
@@ -157,7 +211,7 @@ export function classifyTask(task: string, explicitAgent?: SpecialistId): RouteD
     // The --agent flag wins over any text mention; emit exactly one explicit constraint.
     explicit = explicitAgent;
     for (let i = constraints.length - 1; i >= 0; i--) {
-      if (constraints[i].startsWith("explicit:")) constraints.splice(i, 1);
+      if (constraints[i]?.startsWith("explicit:")) constraints.splice(i, 1);
     }
     constraints.unshift(`explicit:${explicit}`);
   } else {
@@ -180,7 +234,8 @@ export function classifyTask(task: string, explicitAgent?: SpecialistId): RouteD
     reason = `explicit user instruction: ${explicit} (scores: ${fmt(scores)})`;
   } else {
     const ranked = (Object.entries(scores) as Array<[SpecialistId, number]>).sort((a, b) => b[1] - a[1]);
-    const [top, second] = ranked;
+    const top = ranked[0]!;
+    const second = ranked[1]!;
     ambiguous = top[1] === second[1] && top[1] > 0;
     if (insufficient) agent = "matt";
     else if (ambiguous) agent = "matt";
@@ -221,7 +276,7 @@ export function classifyTask(task: string, explicitAgent?: SpecialistId): RouteD
     userConstraints: constraints,
     expectedWorkflow: EXPECTED_WORKFLOW[agent],
     acceptanceCriteria: ACCEPTANCE[agent],
-    clarificationNeeded: ambiguous || insufficient,
+    clarificationNeeded: explicit ? false : ambiguous || insufficient,
   };
 }
 

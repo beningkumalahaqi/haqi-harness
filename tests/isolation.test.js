@@ -1,11 +1,19 @@
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { readdirSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
-import { fileURLToPath } from "node:url";
-import { loadAgentSkills } from "../dist/skills.js";
-import { createIsolatedResourceLoader } from "../dist/runtime/resource-loader.js";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+// Isolation (like workflow.test.js): HAQI_HOME must be set before any dist
+// import is evaluated, so PATHS/state/logs/.pi-agent resolve to a temp dir.
+const haqiHome = mkdtempSync(join(tmpdir(), "haqi-isolation-home-"));
+process.env.HAQI_HOME = haqiHome;
+after(() => rmSync(haqiHome, { recursive: true, force: true }));
+
+const { loadAgentSkills } = await import("../dist/skills.js");
+const { createIsolatedResourceLoader } = await import("../dist/runtime/resource-loader.js");
 
 // Exact expected inventories (sorted). Generated from `node dist/cli.js skills`:
 // main [task-routing], karpathy [karpathy-guidelines], matt = 11 names,
@@ -183,4 +191,59 @@ test("karpathy is not loaded with pstack/matt skills even in plan phase", () => 
   const loader = createIsolatedResourceLoader({ agentId: "karpathy", targetCwd: process.cwd(), phase: "plan" });
   const names = loader.getSkills().skills.map((s) => s.name);
   assert.deepEqual(names, ["karpathy-guidelines"]);
+});
+
+test("extensions/prompts/themes are empty in every phase (main + specialist)", () => {
+  for (const agent of ["main", "matt"]) {
+    for (const phase of ["investigate", "plan", "implement"]) {
+      const loader = createIsolatedResourceLoader({ agentId: agent, targetCwd: process.cwd(), phase });
+      assert.deepEqual(loader.getExtensions().extensions, [], `${agent}/${phase} extensions`);
+      assert.deepEqual(loader.getPrompts().prompts, [], `${agent}/${phase} prompts`);
+      assert.deepEqual(loader.getThemes().themes, [], `${agent}/${phase} themes`);
+    }
+  }
+});
+
+test("context loading: target AGENTS.md included, HOME and ~/.pi/agent sentinels excluded", () => {
+  // Subprocess so HOME is a temp home evaluated by resource-loader's
+  // homedir() boundary (the in-process HOME cannot be repointed safely).
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const loaderUrl = pathToFileURL(join(root, "dist", "runtime", "resource-loader.js")).href;
+  const tmpRoot = mkdtempSync(join(tmpdir(), "haqi-ctx-"));
+  try {
+    const tempHome = join(tmpRoot, "home");
+    const projectDir = join(tempHome, "project");
+    const targetCwd = join(projectDir, "sub");
+    const piAgentDir = join(tempHome, ".pi", "agent");
+    mkdirSync(targetCwd, { recursive: true });
+    mkdirSync(piAgentDir, { recursive: true });
+    writeFileSync(join(tempHome, "AGENTS.md"), "SENTINEL_HOME_CONTEXT");
+    writeFileSync(join(piAgentDir, "AGENTS.md"), "SENTINEL_PI_AGENT_CONTEXT");
+    writeFileSync(join(projectDir, "AGENTS.md"), "SENTINEL_TARGET_CONTEXT");
+    const script = [
+      `const { createIsolatedResourceLoader } = await import(process.env.HAQI_TEST_LOADER);`,
+      `const loader = createIsolatedResourceLoader({ agentId: "matt", targetCwd: process.env.HAQI_TEST_TARGET, phase: "implement" });`,
+      `console.log(JSON.stringify({ agentsFiles: loader.getAgentsFiles().agentsFiles, prompt: loader.getSystemPrompt() }));`,
+    ].join("\n");
+    const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+      encoding: "utf8",
+      timeout: 60_000,
+      env: {
+        ...process.env,
+        HOME: tempHome,
+        HAQI_HOME: join(tmpRoot, "haqi-home"),
+        HAQI_TEST_TARGET: targetCwd,
+        HAQI_TEST_LOADER: loaderUrl,
+      },
+    });
+    const parsed = JSON.parse(out.trim().split("\n").at(-1));
+    const filesText = parsed.agentsFiles.map((f) => `${f.path}\n${f.content}`).join("\n");
+    assert.ok(filesText.includes("SENTINEL_TARGET_CONTEXT"), `target AGENTS.md must be loaded, got: ${filesText}`);
+    assert.ok(parsed.prompt.includes("SENTINEL_TARGET_CONTEXT"), "system prompt must carry the target context");
+    const combined = `${filesText}\n${parsed.prompt}`;
+    assert.equal(combined.includes("SENTINEL_HOME_CONTEXT"), false, "HOME AGENTS.md must never be loaded (home walk boundary)");
+    assert.equal(combined.includes("SENTINEL_PI_AGENT_CONTEXT"), false, "~/.pi/agent AGENTS.md must never be loaded");
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
