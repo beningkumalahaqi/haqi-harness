@@ -4,7 +4,9 @@ Project-local Pi coding-agent orchestrator. Main routes to exactly one specialis
 (Pstack / Matt / Karpathy); each specialist has its own prompt, skills, session and
 workflow gates. Nothing here reads or writes global Pi config (`~/.pi/agent`).
 
-- Build: `npm run build` · Tests: `npm test` · CLI: `node dist/cli.js <cmd>` (or `npm link` for `haqi`)
+- Build: `npm run build` · Tests: `npm test` (33+ node:test tests) · CLI: `node dist/cli.js <cmd>` (or `npm link` for `haqi`)
+- Test isolation: set `HAQI_HOME` to a temp dir before importing/running — it relocates mutable state/logs/`.pi-agent` only (evaluated once at module load); skills/agents/workflows still load from the harness root.
+- TypeScript is strict with `noUnusedLocals`/`noUnusedParameters` enabled: prefix API-required unused params with `_` instead of leaving them unused.
 - SDK runs: isolated agent dir `.pi-agent/` + custom ResourceLoader (see src/runtime/).
 - Workflow gates live in code (src/workflow-controller.ts), not just prompts.
 - Vendored upstream sources in `vendor/` (gitignored); adapted skills in `skills/`.

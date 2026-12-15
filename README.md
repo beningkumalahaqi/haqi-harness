@@ -29,26 +29,29 @@ node dist/cli.js pr --yes                                              # explici
 Offline deterministic smoke (no model call): add `--mock` (or `HAQI_MOCK=1`) to `run`/`plan`.
 Optional shortcut: `alias haqi='node /path/to/haqi-harness/dist/cli.js'` in your own shell session.
 
-## Isolation strategy (verified against docs.pi.dev + Pi 1.6/1.10 SDK)
+## Isolation strategy (verified against docs.pi.dev + Pi SDK 1.10.x / PATH pi 1.6.0)
 
 `.pi/` alone is **not** isolation: Pi also loads `~/.pi/agent` skills/extensions/SYSTEM/AGENTS
 and merges user+project settings. The harness therefore never uses default discovery:
 
 | Layer | Mechanism |
 |---|---|
-| Agent dir | SDK `agentDir` / `PI_CODING_AGENT_DIR` = `<harness>/.pi-agent/` (auth, models, sessions live here) |
+| Agent dir | SDK `agentDir` / `PI_CODING_AGENT_DIR` = `<harness>/.pi-agent/` (auth, models, sessions live here; under `$HAQI_HOME` if that is set) |
 | Settings | `SettingsManager.inMemory(...)` — global settings never read (SDK runs) |
 | Skills | Custom `ResourceLoader` returns **only** the routed agent's skills from `skills/<agent>/` (Main: only its exclusive `task-routing` skill) |
 | Extensions/prompts/themes | Always empty in SDK runs; `--no-extensions --no-skills --no-prompt-templates --no-themes` + explicit `--skill` in `haqi pi` mode |
 | Context files | Target project's `AGENTS.md`/`CLAUDE.md` loaded explicitly (bounded); global agent-dir context never loaded; `--no-context-files` in subprocess mode |
 | Credentials | Local `.pi-agent/auth.json` (via `haqi auth`) or provider env keys passed to `ModelRuntime.setRuntimeApiKey` at runtime. Secrets are never copied from `~/.pi/agent` and never committed (`.pi-agent/` gitignored) |
-| Sessions/logs/state | `<harness>/.pi-agent/sessions/`, `logs/*.jsonl`, `state/workflow.json` — all inside this directory |
+| Sessions/logs/state | `<harness>/.pi-agent/sessions/`, `logs/*.jsonl`, `state/workflow.json` — inside this directory by default; `HAQI_HOME` (set before startup) relocates only state/logs/`.pi-agent`, while skills/agents/workflows stay under the harness root |
 
 Limitation: custom providers defined only in global `~/.pi/agent/models.json` are unavailable
 until re-created locally (`.pi-agent/models.json`) or via env keys — deliberate, since importing
 global config would break isolation.
 
 ## Agents & skills
+
+48 skills total — Main 1 (`task-routing`), Pstack 35, Matt 11, Karpathy 1 — as reported by
+`haqi doctor` / `haqi agents` / `haqi skills`.
 
 | Agent | Role | Skills (local copies; upstream vendored in `vendor/`, gitignored) |
 |---|---|---|
@@ -85,25 +88,37 @@ never bypasses — the workflow controller's approval/verification/manual-review
 `idle → routing → investigating → planning → awaiting_plan_approval? → implementing → testing →
 verifying → browser_verification? → awaiting_manual_review (STOP) → creating_pr? → completed`
 (+ `failed`/`cancelled`). Illegal transitions throw in code. Defaults: plan approval ON for
-Matt/Pstack, OFF for Karpathy (`--approve-plan`/`--no-approve-plan` override); TDD expected for
-Matt/Pstack behavior changes; browser verification only when UI change is warranted and a browser
-tool exists; PR only via `haqi pr --yes`. State persists in `state/workflow.json` for `resume`.
+Matt/Pstack, OFF for Karpathy — the Karpathy default is intentional per the original spec for
+small/low-risk work, not a bug. `run --no-approve-plan` opts out of the gate; approving a paused
+plan happens only via `resume --approve-plan` (`--approve-plan` on `run` does not approve a plan
+that does not exist yet). TDD expected for Matt/Pstack behavior changes; browser verification only
+when UI change is warranted and a browser tool exists; PR only via `haqi pr --yes`. State persists
+in `state/workflow.json` for `resume`.
 Verification runs whitelisted target scripts (`test/typecheck/lint/build/check` from target
-`package.json`); Playwright/E2E are blocked unless `--allow-e2e`. Browser check uses the
-`agent-browser` CLI if present (`HAQI_BROWSER_URL` for dev server), else reports `skipped` honestly.
+`package.json`). Playwright/E2E-type scripts (name or body matching playwright/e2e/cypress/etc.)
+are blocked and recorded skipped by default; `--allow-e2e` explicitly also runs those
+blocked-named/body E2E scripts. `verificationStatus` is `passed` only when ≥1 check actually
+passed — a run with no passed check (all skipped/blocked, or none discovered) is `not_verified`,
+never `passed`. Browser check uses the `agent-browser` CLI if present (`HAQI_BROWSER_URL` for dev
+server, optional `HAQI_BROWSER_CMD` override), else reports `skipped` honestly.
 
 ## CLI
 
 `start` (interactive) · `run "<task>"` · `plan "<task>"` · `resume [--approve-plan]` · `status` ·
-`review` · `pr [--yes|--dry-run]` · `agents` · `skills` · `pi --agent=…` (isolated pi subprocess) ·
-`auth …` · `doctor`. Flags: `--agent --cwd --model provider/id --mock --browser/--no-browser --allow-e2e`.
+`review` · `pr [--yes|-y|--dry-run]` · `agents` · `skills` ·
+`pi --agent=main|pstack|matt|karpathy` (isolated pi subprocess) · `auth [args…]` · `doctor` ·
+`help`/`--help`/`-h`. Flags: `--agent <id>` · `--cwd <dir>` · `--model provider/id` · `--mock` ·
+`--approve-plan` (only effective on `resume`, to approve a paused plan) / `--no-approve-plan` ·
+`--browser`/`--no-browser` · `--allow-e2e` (explicit opt-in; never needed for normal runs) ·
+`--yes`/`-y` and `--dry-run` (for `pr`). Env: `HAQI_MODEL`, `HAQI_THINKING`, `HAQI_MOCK=1`,
+`HAQI_BROWSER_URL` (and optional `HAQI_BROWSER_CMD`), plus provider API keys.
 Target project defaults to the cwd you invoke from (`--cwd` to override).
 
 ## Development
 
 ```bash
 npm run build   # tsc → dist/
-npm test        # node:test — routing, transitions, plan-approval pause/resume, persistence,
+npm test        # node:test (33+ tests) — routing, transitions, plan-approval pause/resume, persistence,
                 # skill isolation (incl. no ~/.pi/agent leakage), verification E2E blocking,
                 # conditional browser, PR authorization gate; mock runner, no paid model calls
 ```
@@ -111,6 +126,6 @@ npm test        # node:test — routing, transitions, plan-approval pause/resume
 ## Known limitations
 
 - TDD/browser/PR steps inside the LLM run rely on specialist prompts + controller gates around them; the controller enforces *when* phases run and checks results, not LLM internals.
-- Browser verification needs `agent-browser` on PATH + `HAQI_BROWSER_URL` (or `index.html`); otherwise skipped with reason — never faked.
+- Browser verification needs `agent-browser` (or `$HAQI_BROWSER_CMD`) on PATH + `HAQI_BROWSER_URL` (or `index.html`); otherwise skipped with reason — never faked.
 - Real model runs need local auth (`haqi auth login`) or a provider env key; global Pi credentials are intentionally not reused.
 - Single active workflow at a time (`state/workflow.json`); no web dashboard, no database.

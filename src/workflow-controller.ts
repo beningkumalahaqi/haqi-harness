@@ -41,6 +41,44 @@ export class WorkflowController {
     this.save(record, note);
   }
 
+  /**
+   * Central failure path: record the error and mark the workflow failed via a legal
+   * transition so history + timestamp are always written. Never assigns state directly.
+   * If the current state has no legal ->failed edge, the failure is still recorded in
+   * history (with timestamp) and persisted, and the original error is rethrown.
+   */
+  private fail(record: WorkflowRecord, err: unknown): never {
+    const message = err instanceof Error ? err.message : String(err);
+    record.error = message;
+    try {
+      if (record.state !== "failed") {
+        this.go(record, "failed", message);
+      } else {
+        this.save(record, message);
+      }
+    } catch {
+      record.updatedAt = new Date().toISOString();
+      record.history.push({ state: record.state, at: record.updatedAt, note: `failed: ${message}` });
+      this.save(record, message);
+    }
+    throw err;
+  }
+
+  /** Clear every artifact/authorization a previous failed or cancelled attempt may have left behind. */
+  private resetForRestart(record: WorkflowRecord): void {
+    record.config.planApproved = false;
+    record.config.prAuthorized = false;
+    record.config.browserVerificationWarranted = false;
+    record.error = undefined;
+    record.plan = undefined;
+    record.investigation = undefined;
+    record.report = undefined;
+    record.checks = [];
+    record.browser = undefined;
+    record.changedFiles = [];
+    record.prUrl = undefined;
+  }
+
   async start(task: string, opts: RunOptions): Promise<WorkflowRecord> {
     const decision = classifyTask(task, opts.agent);
     const record = createRecord({
@@ -52,7 +90,6 @@ export class WorkflowController {
       config: defaultRunConfig(decision.agent, opts),
     });
     this.go(record, "routing", decision.reason);
-    this.save(record);
     return this.runFromInvestigating(record);
   }
 
@@ -64,8 +101,12 @@ export class WorkflowController {
   /**
    * Resume the persisted workflow.
    * - awaiting_plan_approval + approvePlan -> continue implementing with stored plan
-   * - awaiting_plan_approval without approval -> stays paused (returned as-is)
-   * - awaiting_manual_review -> nothing to resume; create PR via `haqi pr`, or start fresh
+   * - awaiting_plan_approval without approval -> stays paused (throws with instructions)
+   * - awaiting_manual_review / completed -> nothing to resume; create PR via `haqi pr`, or start fresh
+   * - creating_pr (interrupted) -> back to awaiting_manual_review so the user can re-run `haqi pr`
+   * - failed / cancelled -> clear stale artifacts/authorizations, restart from routing
+   * - idle -> fresh routing, then the full flow
+   * - mid-flight states -> re-enter legally; a stored approved plan is reused when present
    */
   async resume(opts: { approvePlan?: boolean } = {}): Promise<WorkflowRecord> {
     const record = loadWorkflow();
@@ -74,45 +115,82 @@ export class WorkflowController {
       if (!opts.approvePlan) {
         throw new Error("Plan approval required: re-run with `haqi resume --approve-plan` to approve, or `haqi status` to view the plan.");
       }
-      record.config.planApproved = true;
-      this.go(record, "implementing", "plan approved by user");
-      return this.implementAndFinish(record);
+      return this.approvePlanAndContinue(record);
     }
     if (record.state === "awaiting_manual_review" || record.state === "completed") {
       return record; // paused at the review gate by design
     }
+    if (record.state === "creating_pr") {
+      // Interrupted PR creation: return to manual review instead of pushing again on resume.
+      // The previous --yes authorization does not carry over; re-running `haqi pr --yes` re-authorizes.
+      record.config.prAuthorized = false;
+      this.go(record, "awaiting_manual_review", "PR creation interrupted; back to manual review (re-run `haqi pr --yes` to retry)");
+      return record;
+    }
     if (record.state === "failed" || record.state === "cancelled") {
-      // Restart the same task from routing (new history entries on same record).
+      // Restart the same task from routing with no stale plan/report/approvals from the prior attempt.
+      this.resetForRestart(record);
       this.go(record, "routing", "resume after failure/cancel");
       return this.runFromInvestigating(record);
     }
-    // Mid-flight state after interruption: re-enter at implementing if a plan exists, else investigating.
-    // adjusting via legal path: go to failed then routing is the only generic re-entry.
-    this.go(record, "failed", "interrupted mid-flight; resuming");
+    // Reuse an already-approved stored plan when present (skips investigate + plan runner calls).
+    const reusePlan = Boolean(record.config.planApproved && record.plan?.trim());
+    if (record.state === "idle") {
+      if (!record.agent) {
+        const decision = classifyTask(record.task);
+        record.agent = decision.agent;
+        record.routeReason = decision.reason;
+        record.ambiguous = decision.ambiguous;
+      }
+      record.error = undefined;
+      this.go(record, "routing", "resume idle workflow as a fresh run");
+      return this.runFromInvestigating(record, { reusePlan });
+    }
+    // Mid-flight state after interruption: re-enter via the only generic legal path (failed -> routing),
+    // then pass through investigating/planning states before implementing.
+    record.error = undefined;
+    if (record.state !== "routing") {
+      this.go(record, "failed", "interrupted mid-flight; resuming");
+    }
     this.go(record, "routing", "resume interrupted workflow");
-    return this.runFromInvestigating(record);
+    return this.runFromInvestigating(record, { reusePlan });
   }
 
   async approvePlanAndContinue(record: WorkflowRecord): Promise<WorkflowRecord> {
+    if (record.state !== "awaiting_plan_approval") {
+      throw new Error(`Cannot approve plan: expected state=awaiting_plan_approval (current: ${record.state}).`);
+    }
+    if (record.config.mode !== "implement") {
+      throw new Error("Cannot approve plan: mode=plan workflows do not implement; plan-only runs stop at awaiting_manual_review for review.");
+    }
+    if (!record.plan?.trim()) {
+      throw new Error("Cannot approve plan: no plan recorded for this workflow.");
+    }
     record.config.planApproved = true;
     this.go(record, "implementing", "plan approved");
     return this.implementAndFinish(record);
   }
 
-  private async runFromInvestigating(record: WorkflowRecord): Promise<WorkflowRecord> {
+  private async runFromInvestigating(record: WorkflowRecord, opts: { reusePlan?: boolean } = {}): Promise<WorkflowRecord> {
     const agent = record.agent as SpecialistId;
     try {
-      this.go(record, "investigating");
-      const inv = await this.deps.runner.run({ agentId: agent, phase: "investigate", task: record.task, targetCwd: record.targetCwd, workflowId: record.id });
-      record.investigation = inv.text;
-      this.save(record, `investigation done (${inv.skillsLoaded.length} skills loaded)`);
+      if (!agent) throw new Error("No specialist agent routed for this workflow; cannot investigate.");
+      this.go(record, "investigating", opts.reusePlan ? "resuming with the existing approved plan" : undefined);
+      if (opts.reusePlan) {
+        // Skip investigate + plan runner calls; still pass through planning legally before implementing.
+        this.go(record, "planning", "reusing existing plan on resume");
+      } else {
+        const inv = await this.deps.runner.run({ agentId: agent, phase: "investigate", task: record.task, targetCwd: record.targetCwd, workflowId: record.id });
+        record.investigation = inv.text;
+        this.save(record, `investigation done (${inv.skillsLoaded.length} skills loaded)`);
 
-      this.go(record, "planning");
-      const plan = await this.deps.runner.run({
-        agentId: agent, phase: "plan", task: record.task, targetCwd: record.targetCwd, workflowId: record.id, investigation: inv.text,
-      });
-      record.plan = plan.text;
-      this.save(record, `plan done (${plan.skillsLoaded.length} skills loaded)`);
+        this.go(record, "planning");
+        const plan = await this.deps.runner.run({
+          agentId: agent, phase: "plan", task: record.task, targetCwd: record.targetCwd, workflowId: record.id, investigation: inv.text,
+        });
+        record.plan = plan.text;
+        this.save(record, `plan done (${plan.skillsLoaded.length} skills loaded)`);
+      }
 
       if (record.config.mode === "plan") {
         this.go(record, "awaiting_manual_review", "plan-only run stopped for review");
@@ -126,17 +204,16 @@ export class WorkflowController {
       this.go(record, "implementing");
       return this.implementAndFinish(record);
     } catch (err) {
-      record.error = err instanceof Error ? err.message : String(err);
-      if (record.state !== "failed") {
-        try { this.go(record, "failed", record.error); } catch { record.state = "failed"; this.save(record, record.error); }
-      }
-      throw err;
+      this.fail(record, err);
     }
   }
 
   private async implementAndFinish(record: WorkflowRecord): Promise<WorkflowRecord> {
     const agent = record.agent as SpecialistId;
     try {
+      if (record.config.mode !== "implement") {
+        throw new Error("Cannot implement: mode=plan workflows never implement; they stop at awaiting_manual_review for review.");
+      }
       const impl = await this.deps.runner.run({
         agentId: agent, phase: "implement", task: record.task, targetCwd: record.targetCwd, workflowId: record.id,
         plan: record.plan, investigation: record.investigation,
@@ -154,6 +231,11 @@ export class WorkflowController {
       this.go(record, "verifying");
       this.save(record, hasFailures(record.checks) ? "verification failures present — surfaced at manual review, not hidden" : "verification complete");
 
+      // Recapture changed files after verification (tests may generate files) and union with the pre-test capture.
+      const postVerificationFiles = await (this.deps.changedFiles ?? changedFilesFromGit)(record.targetCwd);
+      record.changedFiles = [...new Set([...record.changedFiles, ...postVerificationFiles])];
+      this.save(record, `changed files after verification: ${record.changedFiles.join(", ") || "(none detected)"}`);
+
       record.config.browserVerificationWarranted =
         record.config.browserVerificationEnabled && browserWarranted(record.changedFiles, record.task);
       if (record.config.browserVerificationWarranted) {
@@ -167,9 +249,7 @@ export class WorkflowController {
       this.go(record, "awaiting_manual_review", "STOP: manual review required. PR only via explicit `haqi pr --yes`.");
       return record;
     } catch (err) {
-      record.error = err instanceof Error ? err.message : String(err);
-      try { this.go(record, "failed", record.error); } catch { record.state = "failed"; this.save(record, record.error); }
-      throw err;
+      this.fail(record, err);
     }
   }
 }

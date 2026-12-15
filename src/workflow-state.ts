@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SpecialistId } from "./agents.js";
 import { PATHS } from "./paths.js";
@@ -117,6 +118,33 @@ export function transition(record: WorkflowRecord, next: WorkflowState, note?: s
   if (!legal.includes(next)) {
     throw new Error(`Illegal workflow transition: ${record.state} -> ${next}. Legal: ${legal.join(", ") || "(none)"}`);
   }
+  // Config-aware gates: the state table alone must not let a workflow skip mandatory stops.
+  if (next === "creating_pr") {
+    if (!record.config || record.config.mode !== "implement") {
+      throw new Error(
+        `Cannot transition to creating_pr: plan-only workflows (mode=plan) must never create a PR; ` +
+          `they stop at awaiting_manual_review for review. Current mode: ${record.config?.mode ?? "(missing)"}.`,
+      );
+    }
+    if (!record.report?.trim()) {
+      throw new Error(
+        "Cannot transition to creating_pr: no implementation report recorded for this workflow; " +
+          "PR creation requires a completed implementation (report present) at awaiting_manual_review.",
+      );
+    }
+  }
+  if (next === "implementing" && record.config?.requirePlanApproval && !record.config?.planApproved) {
+    throw new Error(
+      `Cannot transition ${record.state} -> implementing: plan approval is required ` +
+        `(requirePlanApproval=true, planApproved=false). Approve the plan before implementing.`,
+    );
+  }
+  if (next === "browser_verification" && !record.config?.browserVerificationWarranted) {
+    throw new Error(
+      `Cannot transition ${record.state} -> browser_verification: browser verification is not warranted ` +
+        `for this workflow (config.browserVerificationWarranted=false).`,
+    );
+  }
   record.state = next;
   record.updatedAt = new Date().toISOString();
   record.history.push({ state: next, at: record.updatedAt, ...(note ? { note } : {}) });
@@ -125,24 +153,74 @@ export function transition(record: WorkflowRecord, next: WorkflowState, note?: s
 /** Persist active workflow to state/workflow.json (local JSON; no secrets are stored here). */
 export function saveWorkflow(record: WorkflowRecord): void {
   mkdirSync(PATHS.stateDir, { recursive: true });
-  const tmp = join(PATHS.stateDir, ".workflow.tmp.json");
-  writeFileSync(tmp, JSON.stringify(record, null, 2) + "\n");
-  renameSync(tmp, PATHS.workflowState);
+  // Unique temp name per write so concurrent writers cannot clobber each other's temp file mid-write.
+  const tmp = join(PATHS.stateDir, `.workflow.${process.pid}.${randomUUID()}.tmp.json`);
+  try {
+    writeFileSync(tmp, JSON.stringify(record, null, 2) + "\n");
+    renameSync(tmp, PATHS.workflowState);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
+const BOOLEAN_CONFIG_FIELDS = [
+  "requirePlanApproval",
+  "planApproved",
+  "browserVerificationEnabled",
+  "browserVerificationWarranted",
+  "tddExpected",
+  "allowE2e",
+  "prAuthorized",
+] as const;
+
+function corruptWorkflow(detail: string): Error {
+  return new Error(`Corrupt workflow state file at ${PATHS.workflowState}: ${detail}`);
+}
+
+/**
+ * Validate parsed state before trusting it. Returns null ONLY from loadWorkflow when the
+ * file is absent; corrupt JSON or an invalid shape throws a clear "Corrupt ..." error so a
+ * damaged state file is never silently mistaken for "no workflow".
+ */
+function validateWorkflowRecord(value: unknown): WorkflowRecord {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw corruptWorkflow("expected a JSON object");
+  }
+  const record = value as Partial<WorkflowRecord>;
+  if (typeof record.id !== "string" || !/^wf-[A-Za-z0-9_-]+$/.test(record.id)) {
+    throw corruptWorkflow(`invalid workflow id ${JSON.stringify(record.id)} (expected wf-<id>)`);
+  }
+  if (typeof record.state !== "string" || !(record.state in TRANSITIONS)) {
+    throw corruptWorkflow(`unknown workflow state ${JSON.stringify(record.state)}`);
+  }
+  if (typeof record.targetCwd !== "string") {
+    throw corruptWorkflow("targetCwd must be a string");
+  }
+  if (!record.config || typeof record.config !== "object" || Array.isArray(record.config)) {
+    throw corruptWorkflow("config object is missing");
+  }
+  for (const field of BOOLEAN_CONFIG_FIELDS) {
+    if (typeof record.config[field] !== "boolean") {
+      throw corruptWorkflow(`config.${field} must be a boolean`);
+    }
+  }
+  if (record.config.mode === undefined) {
+    // Backward compat: pre-mode state files were implementation runs.
+    record.config.mode = "implement";
+  } else if (record.config.mode !== "implement" && record.config.mode !== "plan") {
+    throw corruptWorkflow(`config.mode must be "implement" or "plan", got ${JSON.stringify(record.config.mode)}`);
+  }
+  return record as WorkflowRecord;
 }
 
 export function loadWorkflow(): WorkflowRecord | null {
   if (!existsSync(PATHS.workflowState)) return null;
+  let parsed: unknown;
   try {
-    return JSON.parse(readFileSync(PATHS.workflowState, "utf8")) as WorkflowRecord;
-  } catch {
-    return null;
+    parsed = JSON.parse(readFileSync(PATHS.workflowState, "utf8"));
+  } catch (err) {
+    throw corruptWorkflow(`invalid JSON (${err instanceof Error ? err.message : String(err)})`);
   }
-}
-
-export function clearWorkflow(): void {
-  saveWorkflowTerminal();
-}
-
-function saveWorkflowTerminal(): void {
-  // Keep the last record on disk for `haqi status`/`review`; replaced on next run.
+  return validateWorkflowRecord(parsed);
 }

@@ -44,7 +44,13 @@ export function formatReview(record: import("./workflow-state.js").WorkflowRecor
   if (record.prUrl) L.push("", `## PR: ${record.prUrl}`);
   if (record.error) L.push("", `## Error: ${record.error}`);
   L.push("", "## History", record.history.map((h) => `- ${h.at} ${h.state}${h.note ? ` — ${h.note}` : ""}`).join("\n"));
-  if (record.state === "awaiting_manual_review") L.push("", "STOPPED at manual review gate. Next: review the diff, then `haqi pr` (preview) / `haqi pr --yes` (create), or start a new task.");
+  if (record.state === "awaiting_manual_review") {
+    if (record.config.mode === "plan") {
+      L.push("", "STOPPED: plan-only run. No implementation was made and no PR will be created. Next: review the plan above, then start a new task with `haqi run \"<task>\"` if you want it implemented.");
+    } else {
+      L.push("", "STOPPED at manual review gate. Next: review the diff, then `haqi pr` (preview) / `haqi pr --yes` (create), or start a new task.");
+    }
+  }
   if (record.state === "awaiting_plan_approval") L.push("", "PAUSED for plan approval. Next: `haqi resume --approve-plan`.");
   return L.join("\n");
 }

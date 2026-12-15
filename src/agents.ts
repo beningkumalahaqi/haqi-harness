@@ -5,6 +5,33 @@ import { PATHS } from "./paths.js";
 export type AgentId = "main" | "pstack" | "matt" | "karpathy";
 export type SpecialistId = Exclude<AgentId, "main">;
 
+/** Reasoning levels accepted by the Pi SDK (`thinkingLevel`). */
+export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+export const THINKING_LEVELS: readonly ThinkingLevel[] = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+export function isThinkingLevel(value: unknown): value is ThinkingLevel {
+  return typeof value === "string" && (THINKING_LEVELS as readonly string[]).includes(value);
+}
+
+/**
+ * Validate a user-supplied level (e.g. HAQI_THINKING). Invalid/empty values
+ * silently fall back to the agent default.
+ */
+export function parseThinkingLevel(value: string | undefined, fallback: ThinkingLevel): ThinkingLevel {
+  if (!value) return fallback;
+  const normalized = value.trim().toLowerCase();
+  return isThinkingLevel(normalized) ? normalized : fallback;
+}
+
 export interface AgentDef {
   id: AgentId;
   displayName: string;
@@ -14,7 +41,7 @@ export interface AgentDef {
   sourceRepo: string;
   defaultRequirePlanApproval: boolean;
   tddExpected: boolean;
-  defaultThinking: string;
+  defaultThinking: ThinkingLevel;
   sourceNote: string;
 }
 
@@ -84,7 +111,7 @@ export function loadAgentPrompt(id: AgentId): string {
   return `You are the ${def.displayName} agent. ${def.role}`;
 }
 
-/** Directory containing this agent's skills, or null for main. */
+/** Directory containing this agent's skills, or null when an agent has none. */
 export function agentSkillsDir(id: AgentId): string | null {
   const def = getAgent(id);
   return def.skillsSubdir ? join(PATHS.skillsDir, def.skillsSubdir) : null;

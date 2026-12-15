@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { accessSync, constants, existsSync, mkdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { BrowserResult } from "./workflow-state.js";
 import { PATHS } from "./paths.js";
 
@@ -10,8 +12,9 @@ const UI_TASK_RE = /\b(layout|navigation|nav bar|sidebar|form|button|modal|dialo
 
 /** Conditional browser verification: only when UI/frontend behavior plausibly changed. */
 export function browserWarranted(changedFiles: string[], task: string): boolean {
-  if (changedFiles.some((f) => UI_FILE_RE.test(f) || UI_PATH_RE.test(f))) return true;
-  return UI_TASK_RE.test(task) && changedFiles.length > 0 ? true : UI_TASK_RE.test(task);
+  const fileMatch = changedFiles.some((f) => UI_FILE_RE.test(f) || UI_PATH_RE.test(f));
+  const taskMatch = UI_TASK_RE.test(task);
+  return fileMatch || (taskMatch && changedFiles.length > 0);
 }
 
 function which(cmd: string): Promise<boolean> {
@@ -26,6 +29,72 @@ function run(cmd: string, args: string[], timeoutMs = 60_000): Promise<{ ok: boo
   });
 }
 
+/**
+ * HAQI_BROWSER_CMD policy: reject values containing whitespace (or starting with "-").
+ * A value containing "/" is treated as a path and must exist, be a file, and be
+ * executable. Any other (bare) value must be found via `which`. This prevents a
+ * configured value such as "agent-browser --evil" or an arbitrary shell fragment
+ * from being executed; execFile never invokes a shell either way.
+ */
+async function resolveBrowserCmd(
+  raw: string | undefined,
+): Promise<{ cmd: string } | { error: string }> {
+  const cmd = (raw ?? "").trim() || "agent-browser";
+  if (/\s/.test(cmd) || cmd.includes("\0") || cmd.startsWith("-")) {
+    return { error: `Invalid HAQI_BROWSER_CMD "${cmd}": must be a bare command name on PATH or an executable path, without whitespace.` };
+  }
+  if (cmd.includes("/")) {
+    try {
+      accessSync(cmd, constants.X_OK);
+      if (!statSync(cmd).isFile()) throw new Error("not a file");
+      return { cmd };
+    } catch {
+      return { error: `Invalid HAQI_BROWSER_CMD "${cmd}": path does not exist, is not a file, or is not executable.` };
+    }
+  }
+  if (!(await which(cmd))) {
+    return { error: `No interactive browser tool found (${cmd} not on PATH). Install it or set HAQI_BROWSER_CMD; code-inspection alone is not claimed as browser verification.` };
+  }
+  return { cmd };
+}
+
+/**
+ * Validate HAQI_BROWSER_URL, falling back to <cwd>/index.html as a file URL.
+ * Only http/https/file URLs are allowed and values starting with "-" are rejected,
+ * so the URL can never be interpreted as a flag by the browser CLI. A validated
+ * URL is then passed as-is (no "--" separator is used).
+ */
+function resolveBrowserUrl(
+  raw: string | undefined,
+  targetCwd: string,
+): { url: string } | { error: string; invalid: boolean } {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) {
+    const index = join(targetCwd, "index.html");
+    if (existsSync(index)) return { url: pathToFileURL(index).href };
+    return {
+      error: "No URL to inspect: set HAQI_BROWSER_URL (dev server) — harness will not guess/start servers.",
+      invalid: false,
+    };
+  }
+  if (trimmed.startsWith("-")) {
+    return { error: `Invalid HAQI_BROWSER_URL "${trimmed}": URLs starting with "-" are rejected.`, invalid: true };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { error: `Invalid HAQI_BROWSER_URL "${trimmed}": not a valid URL.`, invalid: true };
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:" && parsed.protocol !== "file:") {
+    return { error: `Invalid HAQI_BROWSER_URL "${trimmed}": only http, https, and file URLs are allowed.`, invalid: true };
+  }
+  if ((parsed.protocol === "http:" || parsed.protocol === "https:") && !parsed.hostname) {
+    return { error: `Invalid HAQI_BROWSER_URL "${trimmed}": http/https URLs must include a host.`, invalid: true };
+  }
+  return { url: trimmed };
+}
+
 export interface BrowserVerifier {
   verify(targetCwd: string, changedFiles: string[], task: string): Promise<BrowserResult>;
 }
@@ -36,25 +105,42 @@ export interface BrowserVerifier {
  * Set HAQI_BROWSER_URL to the running dev-server URL; otherwise tries <cwd>/index.html.
  */
 export const agentBrowserVerifier: BrowserVerifier = {
-  async verify(targetCwd, changedFiles, task) {
-    if (!(await which(process.env.HAQI_BROWSER_CMD || "agent-browser"))) {
-      return { status: "skipped", reason: "No interactive browser tool found (agent-browser not on PATH). Install it or set HAQI_BROWSER_CMD; code-inspection alone is not claimed as browser verification." };
+  async verify(targetCwd, _changedFiles, _task) {
+    const cmdRes = await resolveBrowserCmd(process.env.HAQI_BROWSER_CMD);
+    if ("error" in cmdRes) return { status: "skipped", reason: cmdRes.error };
+    const cmd = cmdRes.cmd;
+    const urlRes = resolveBrowserUrl(process.env.HAQI_BROWSER_URL, targetCwd);
+    if ("error" in urlRes) {
+      return urlRes.invalid
+        ? { status: "failed", reason: urlRes.error }
+        : { status: "skipped", reason: urlRes.error };
     }
-    const cmd = process.env.HAQI_BROWSER_CMD || "agent-browser";
-    const url = process.env.HAQI_BROWSER_URL || (existsSync(join(targetCwd, "index.html")) ? `file://${join(targetCwd, "index.html")}` : "");
-    if (!url) {
-      return { status: "skipped", reason: "No URL to inspect: set HAQI_BROWSER_URL (dev server) — harness will not guess/start servers." };
-    }
+    const url = urlRes.url;
     const open = await run(cmd, ["open", url]);
     if (!open.ok) return { status: "failed", reason: `browser open failed: ${open.out}` };
-    const snap = await run(cmd, ["snapshot"]);
-    const shot = join(PATHS.logsDir, `browser-${Date.now()}.png`);
-    const screenshot = await run(cmd, ["screenshot", shot]);
-    return {
-      status: snap.ok ? "performed" : "failed",
-      reason: snap.ok ? `Opened ${url} and captured snapshot${screenshot.ok ? ` + screenshot ${shot}` : ""}.` : `snapshot failed: ${snap.out}`,
-      observation: snap.ok ? snap.out.slice(0, 2000) : undefined,
-    };
+    try {
+      const snap = await run(cmd, ["snapshot"]);
+      if (!snap.ok) return { status: "failed", reason: `snapshot failed: ${snap.out}` };
+      let screenshotNote: string;
+      try {
+        mkdirSync(PATHS.logsDir, { recursive: true });
+        const shot = join(PATHS.logsDir, `browser-${Date.now()}-${randomUUID().slice(0, 8)}.png`);
+        const screenshot = await run(cmd, ["screenshot", shot]);
+        screenshotNote = screenshot.ok
+          ? ` + screenshot ${shot}`
+          : `; screenshot failed: ${screenshot.out || "unknown error"}`;
+      } catch (err) {
+        screenshotNote = `; screenshot failed: ${err instanceof Error ? err.message : String(err)}`;
+      }
+      return {
+        status: "performed",
+        reason: `Opened ${url} and captured snapshot${screenshotNote}.`,
+        observation: snap.out.slice(0, 2000),
+      };
+    } finally {
+      // Best-effort: closing the browser must never change the verification result.
+      await run(cmd, ["close"]).catch(() => undefined);
+    }
   },
 };
 
@@ -66,14 +152,27 @@ export const noBrowserVerifier: BrowserVerifier = {
 
 export function changedFilesFromGit(targetCwd: string): Promise<string[]> {
   return new Promise((resolve) => {
-    execFile("git", ["-C", targetCwd, "status", "--porcelain"], { timeout: 30_000 }, (err, stdout) => {
-      if (err) return resolve([]);
-      const files = stdout
-        .split("\n")
-        .map((l) => l.slice(3).trim())
-        .filter(Boolean)
-        .map((f) => f.replace(/^"|"$/g, ""));
-      resolve(files);
-    });
+    execFile(
+      "git",
+      ["-C", targetCwd, "status", "--porcelain", "-z", "--untracked-files=all"],
+      { timeout: 30_000, maxBuffer: 10 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err) return resolve([]);
+        const files: string[] = [];
+        const fields = stdout.split("\0");
+        for (let i = 0; i < fields.length; i++) {
+          const entry = fields[i];
+          if (!entry || entry.length < 4) continue;
+          const status = entry.slice(0, 2);
+          const path = entry.slice(3);
+          if (!path) continue;
+          // Rename/copy: in -z mode the entry carries the new ("to") path and the
+          // next NUL field is the original path, which we consume and skip.
+          if (status.includes("R") || status.includes("C")) i++;
+          files.push(path);
+        }
+        resolve(files);
+      },
+    );
   });
 }

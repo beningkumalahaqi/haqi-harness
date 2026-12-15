@@ -1,19 +1,39 @@
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { WorkflowController } from "../dist/workflow-controller.js";
-import { MockRunner } from "../dist/runtime/mock-runner.js";
-import { HarnessLogger } from "../dist/logger.js";
-import { createRecord, transition, loadWorkflow, saveWorkflow } from "../dist/workflow-state.js";
-import { defaultRunConfig } from "../dist/approvals.js";
-import { discoverChecks, runVerification } from "../dist/verification.js";
-import { browserWarranted } from "../dist/browser.js";
-import { previewPr } from "../dist/pr.js";
+
+// Isolation: HAQI_HOME must be set BEFORE any dist module is imported, because
+// src/paths.ts evaluates PATHS (state/logs/.pi-agent) at module load. Static
+// imports of dist modules would load PATHS first, so every dist import below
+// is dynamic and happens after this assignment (top-level await, ESM tests).
+const tmpDirs = [];
+function makeTmp(prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tmpDirs.push(dir);
+  return dir;
+}
+
+const haqiHome = makeTmp("haqi-home-");
+process.env.HAQI_HOME = haqiHome;
+
+const { WorkflowController } = await import("../dist/workflow-controller.js");
+const { MockRunner } = await import("../dist/runtime/mock-runner.js");
+const { HarnessLogger } = await import("../dist/logger.js");
+const { createRecord, transition, loadWorkflow } = await import("../dist/workflow-state.js");
+const { defaultRunConfig } = await import("../dist/approvals.js");
+const verificationMod = await import("../dist/verification.js");
+const { discoverChecks, runVerification, verificationStatus } = verificationMod;
+const { browserWarranted } = await import("../dist/browser.js");
+const { previewPr, createPr } = await import("../dist/pr.js");
+
+after(() => {
+  for (const dir of tmpDirs) rmSync(dir, { recursive: true, force: true });
+});
 
 function tmpTarget(withPkg = true) {
-  const dir = mkdtempSync(join(tmpdir(), "haqi-test-"));
+  const dir = makeTmp("haqi-test-");
   if (withPkg) {
     writeFileSync(
       join(dir, "package.json"),
@@ -35,11 +55,30 @@ function controller(runner, extra = {}) {
   return new WorkflowController({
     runner,
     browserVerifier: { verify: async () => ({ status: "skipped", reason: "test" }) },
-    logger: new HarnessLogger(),
+    logger: new HarnessLogger(() => {}),
     changedFiles: async () => ["src/api.ts"],
     verify: async () => [{ name: "test", command: "npm run test", status: "passed", detail: "ok" }],
     ...extra,
   });
+}
+
+function countingBrowserVerifier(result = { status: "performed", reason: "counting fake UI check" }) {
+  const verifier = {
+    calls: [],
+    verify: async (...args) => {
+      verifier.calls.push(args);
+      return result;
+    },
+  };
+  return verifier;
+}
+
+// verificationStatus() may return the status string directly or an object
+// carrying it; normalize so the assertion below stays about the exact value.
+function statusOf(value) {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object") return value.status ?? value.verificationStatus ?? value.state;
+  return value;
 }
 
 test("illegal transition throws (cannot skip gates)", () => {
@@ -66,6 +105,35 @@ test("matt run pauses at plan approval; resume --approve-plan continues to manua
   assert.equal(runner.calls.some((r) => r.phase === "implement"), true);
 });
 
+test("resume without approval throws and state stays awaiting_plan_approval", async () => {
+  const runner = new MockRunner();
+  const c = controller(runner);
+  const rec = await c.start("Implement backend API endpoint for invoices", { targetCwd: tmpTarget() });
+  assert.equal(rec.agent, "matt");
+  assert.equal(rec.state, "awaiting_plan_approval");
+  await assert.rejects(() => c.resume({}), /Plan approval required/);
+  const loaded = loadWorkflow();
+  assert.equal(loaded.id, rec.id);
+  assert.equal(loaded.state, "awaiting_plan_approval");
+  assert.equal(runner.calls.some((r) => r.phase === "implement"), false);
+});
+
+test("pstack large task pauses at plan approval without implementing", async () => {
+  const runner = new MockRunner();
+  const c = controller(runner);
+  const rec = await c.start("Large multi-stage architecture migration across multiple components, autonomous end-to-end", {
+    targetCwd: tmpTarget(),
+  });
+  assert.equal(rec.agent, "pstack");
+  assert.equal(rec.state, "awaiting_plan_approval");
+  assert.equal(runner.calls.some((r) => r.phase === "investigate"), true);
+  assert.equal(runner.calls.some((r) => r.phase === "plan"), true);
+  assert.equal(runner.calls.some((r) => r.phase === "implement"), false);
+  const loaded = loadWorkflow();
+  assert.equal(loaded.id, rec.id);
+  assert.equal(loaded.state, "awaiting_plan_approval");
+});
+
 test("karpathy small task goes straight through (no plan approval by default)", async () => {
   const runner = new MockRunner();
   const c = controller(runner);
@@ -84,6 +152,54 @@ test("plan-only mode never implements", async () => {
   assert.ok(rec.plan.includes("PLAN"));
 });
 
+test("verification failure is surfaced at manual review, not hidden", async () => {
+  const runner = new MockRunner();
+  const c = controller(runner, {
+    verify: async () => [{ name: "test", command: "npm run test", status: "failed", detail: "1 failing", exitCode: 1 }],
+  });
+  const rec = await c.start("Fix a typo", { targetCwd: tmpTarget() });
+  assert.equal(rec.agent, "karpathy");
+  assert.equal(rec.state, "awaiting_manual_review");
+  assert.equal(rec.checks[0].name, "test");
+  assert.equal(rec.checks[0].status, "failed");
+  const loaded = loadWorkflow();
+  assert.equal(loaded.id, rec.id);
+  assert.equal(loaded.state, "awaiting_manual_review");
+  assert.equal(loaded.checks[0].status, "failed");
+});
+
+test("warranted UI change calls browser verifier once and records browser_verification", async () => {
+  const runner = new MockRunner();
+  const browserVerifier = countingBrowserVerifier();
+  const c = controller(runner, {
+    browserVerifier,
+    changedFiles: async () => ["src/components/Button.tsx"],
+  });
+  const rec = await c.start("Fix a typo and adjust button color", { targetCwd: tmpTarget() });
+  assert.equal(browserVerifier.calls.length, 1);
+  assert.equal(rec.config.browserVerificationEnabled, true);
+  assert.equal(rec.config.browserVerificationWarranted, true);
+  assert.equal(rec.browser.status, "performed");
+  assert.ok(rec.history.some((h) => h.state === "browser_verification"), "history must include browser_verification");
+  assert.equal(rec.state, "awaiting_manual_review");
+});
+
+test("browser verification disabled (browserEnabled:false) never calls the verifier", async () => {
+  const runner = new MockRunner();
+  const browserVerifier = countingBrowserVerifier();
+  const c = controller(runner, {
+    browserVerifier,
+    changedFiles: async () => ["src/components/Button.tsx"],
+  });
+  const rec = await c.start("Fix a typo and adjust button color", { targetCwd: tmpTarget(), browserEnabled: false });
+  assert.equal(browserVerifier.calls.length, 0);
+  assert.equal(rec.config.browserVerificationEnabled, false);
+  assert.equal(rec.config.browserVerificationWarranted, false);
+  assert.equal(rec.browser.status, "skipped");
+  assert.equal(rec.history.some((h) => h.state === "browser_verification"), false);
+  assert.equal(rec.state, "awaiting_manual_review");
+});
+
 test("verification discovery blocks playwright/e2e scripts", () => {
   const dir = tmpTarget();
   const d = discoverChecks(dir);
@@ -91,6 +207,57 @@ test("verification discovery blocks playwright/e2e scripts", () => {
   assert.ok(d.blocked.includes("e2e") || d.blocked.includes("test:e2e"));
   const d2 = discoverChecks(dir, true);
   assert.ok(!d2.blocked.length);
+});
+
+test("playwright via pretest lifecycle script is blocked and never run", async () => {
+  const dir = makeTmp("haqi-pretest-");
+  // The pretest command mentions playwright (so it must be blocked) and leaves
+  // a marker file if it is ever executed. npm auto-runs `pretest` before
+  // `test`, so merely listing pretest as blocked is not enough: running the
+  // whitelisted `test` script must not trigger the lifecycle hook either.
+  writeFileSync(
+    join(dir, "package.json"),
+    JSON.stringify({
+      name: "x",
+      scripts: {
+        pretest: "node -e \"require('fs').writeFileSync('PRETEST_RAN','x')\" # playwright",
+        test: "node -e \"\"",
+        typecheck: "node -e \"\"",
+      },
+    }),
+  );
+  const d = discoverChecks(dir);
+  assert.ok(d.blocked.includes("pretest"), `expected pretest in blocked, got blocked=${JSON.stringify(d.blocked)}`);
+  assert.equal(d.scripts.includes("pretest"), false);
+  const results = await runVerification(dir);
+  assert.equal(results.some((r) => r.name === "pretest" && r.command !== null), false);
+  assert.equal(results.some((r) => r.name === "pretest" && r.status === "passed"), false);
+  assert.equal(results.some((r) => r.command && /playwright/i.test(r.command)), false);
+  assert.equal(
+    existsSync(join(dir, "PRETEST_RAN")),
+    false,
+    "pretest lifecycle script must never execute during verification (npm runs it automatically before test)",
+  );
+});
+
+test("verificationStatus: all-skipped checks are not_verified, not a pass", async () => {
+  assert.equal(typeof verificationStatus, "function", "dist/verification.js must export verificationStatus()");
+  const skipped = [
+    { name: "test", command: null, status: "skipped", detail: "skipped" },
+    { name: "e2e", command: null, status: "skipped", detail: "Blocked by harness policy" },
+  ];
+  assert.equal(statusOf(verificationStatus(skipped)), "not_verified");
+  // Same conclusion via the real discovery/runner path: a target whose only
+  // scripts are blocked E2E yields only skipped results.
+  const dir = makeTmp("haqi-allskipped-");
+  writeFileSync(
+    join(dir, "package.json"),
+    JSON.stringify({ name: "x", scripts: { e2e: "playwright test", "test:e2e": "playwright test" } }),
+  );
+  const results = await runVerification(dir);
+  assert.ok(results.length > 0, "runVerification should report the blocked scripts as skipped entries");
+  assert.ok(results.every((r) => r.status === "skipped"), `expected all skipped, got ${JSON.stringify(results)}`);
+  assert.equal(statusOf(verificationStatus(results)), "not_verified");
 });
 
 test("real verification runs whitelisted npm test", async () => {
@@ -115,5 +282,26 @@ test("PR preview works and creation requires explicit authorization", async () =
   rec.state = "awaiting_manual_review";
   const preview = await previewPr(rec);
   assert.ok(Array.isArray(preview.blockers));
-  await assert.rejects(() => import("../dist/pr.js").then((m) => m.createPr(rec)), /not authorized/);
+  await assert.rejects(() => createPr(rec), /not authorized/);
+});
+
+test("authorized PR creation rejects with blocker text when preview is not ready (non-git target)", async () => {
+  const rec = createRecord({ task: "x", targetCwd: tmpTarget(false), config: defaultRunConfig("karpathy", { targetCwd: "" }) });
+  rec.agent = "karpathy";
+  rec.state = "awaiting_manual_review";
+  rec.config.prAuthorized = true;
+  const preview = await previewPr(rec);
+  assert.equal(preview.ready, false);
+  assert.ok(preview.blockers.length > 0, "non-git target must produce PR blockers");
+  await assert.rejects(
+    () => createPr(rec),
+    (err) => {
+      assert.match(err.message, /Not ready/);
+      assert.ok(
+        preview.blockers.some((b) => err.message.includes(b)),
+        `error must carry blocker text from preview ${JSON.stringify(preview.blockers)}, got: ${err.message}`,
+      );
+      return true;
+    },
+  );
 });

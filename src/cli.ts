@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { constants as OS_CONSTANTS } from "node:os";
 import { createInterface } from "node:readline";
 import { join, resolve } from "node:path";
-import { AGENTS, SPECIALISTS, type SpecialistId } from "./agents.js";
+import { AGENTS, SPECIALISTS, type AgentId, type SpecialistId } from "./agents.js";
 import { agentBrowserVerifier, noBrowserVerifier } from "./browser.js";
 import { HarnessLogger } from "./logger.js";
 import { agentsSummary, formatReview, skillsSummary } from "./orchestrator.js";
@@ -23,6 +24,7 @@ interface Flags {
   cwd?: string;
   model?: string;
   mock: boolean;
+  /** Tri-state, last flag wins: true = --approve-plan, false = --no-approve-plan, undefined = unspecified. */
   approvePlan?: boolean;
   noApprovePlan: boolean;
   browser?: boolean;
@@ -31,29 +33,104 @@ interface Flags {
   dryRun: boolean;
 }
 
+/** CLI usage error: reported cleanly and exits 2 (vs 1 for runtime failures). */
+class UsageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UsageError";
+  }
+}
+
+/** Validate an --agent string against the allowed set BEFORE casting it to an id type. */
+function validatedAgent(raw: string, allowed: readonly string[]): string {
+  if (!raw) throw new UsageError(`--agent requires a value (one of: ${allowed.join(", ")})`);
+  if (!allowed.includes(raw)) throw new UsageError(`--agent must be one of: ${allowed.join(", ")} (got "${raw}")`);
+  return raw;
+}
+
+function parseSpecialist(raw: string): SpecialistId {
+  return validatedAgent(raw, SPECIALISTS) as SpecialistId;
+}
+
+function parseAgentId(raw: string): AgentId {
+  return validatedAgent(raw, Object.keys(AGENTS)) as AgentId;
+}
+
+/**
+ * Value for `--flag value`: must exist, be non-empty, and must not look like
+ * another flag (so `--cwd --mock x` errors instead of consuming --mock as cwd).
+ * Use the `--flag=value` form for values that genuinely start with `-`.
+ */
+function valueAfter(args: string[], i: number, flag: string): string {
+  const v = args[i + 1];
+  if (v === undefined || v === "") throw new UsageError(`${flag} requires a value. Usage: ${flag} <value> or ${flag}=<value>`);
+  if (v.length > 1 && v.startsWith("-")) {
+    throw new UsageError(`${flag} requires a value; "${v}" looks like a flag. Use ${flag}=${v} if that is really the value.`);
+  }
+  return v;
+}
+
+/** Value for `--flag=value`: must be non-empty. */
+function inlineValue(arg: string, prefix: string, flag: string): string {
+  const v = arg.slice(prefix.length);
+  if (!v) throw new UsageError(`${flag} requires a value. Usage: ${flag} <value> or ${flag}=<value>`);
+  return v;
+}
+
+/** Boolean value for `--flag=true|false` (also 1/0); anything else is a usage error with a hint. */
+function boolFlagValue(arg: string, flag: string): boolean {
+  const raw = arg.slice(flag.length + 1);
+  const v = raw.toLowerCase();
+  if (v === "true" || v === "1") return true;
+  if (v === "false" || v === "0") return false;
+  throw new UsageError(`${flag} expects =true or =false (got "${raw}"). Example: ${flag}=true`);
+}
+
+function assertNoPositionals(command: string, flags: Flags, usage?: string): void {
+  if (flags.positional.length) {
+    throw new UsageError(`${usage ?? `Usage: haqi ${command}`} (unexpected argument(s): ${flags.positional.join(" ")})`);
+  }
+}
+
 function parseFlags(args: string[]): Flags {
   const f: Flags = { positional: [], mock: false, noApprovePlan: false, allowE2e: false, yes: false, dryRun: false };
+  let afterSeparator = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    const next = () => args[++i] ?? "";
-    if (a === "--agent") f.agent = next() as SpecialistId;
-    else if (a.startsWith("--agent=")) f.agent = a.slice(8) as SpecialistId;
-    else if (a === "--cwd") f.cwd = next();
-    else if (a.startsWith("--cwd=")) f.cwd = a.slice(6);
-    else if (a === "--model") f.model = next();
-    else if (a.startsWith("--model=")) f.model = a.slice(8);
+    if (afterSeparator) {
+      f.positional.push(a);
+      continue;
+    }
+    if (a === "--") {
+      afterSeparator = true;
+      continue;
+    }
+    if (a === "--agent") { f.agent = parseSpecialist(valueAfter(args, i, a)); i++; }
+    else if (a.startsWith("--agent=")) f.agent = parseSpecialist(a.slice(8));
+    else if (a === "--cwd") { f.cwd = valueAfter(args, i, a); i++; }
+    else if (a.startsWith("--cwd=")) f.cwd = inlineValue(a, "--cwd=", "--cwd");
+    else if (a === "--model") { f.model = valueAfter(args, i, a); i++; }
+    else if (a.startsWith("--model=")) f.model = inlineValue(a, "--model=", "--model");
     else if (a === "--mock") f.mock = true;
-    else if (a === "--approve-plan") f.approvePlan = true;
-    else if (a === "--no-approve-plan") f.noApprovePlan = true;
+    else if (a.startsWith("--mock=")) f.mock = boolFlagValue(a, "--mock");
+    // --approve-plan / --no-approve-plan: single tri-state field, last flag on the line wins.
+    else if (a === "--approve-plan") { f.approvePlan = true; f.noApprovePlan = false; }
+    else if (a.startsWith("--approve-plan=")) { f.approvePlan = boolFlagValue(a, "--approve-plan"); f.noApprovePlan = !f.approvePlan; }
+    else if (a === "--no-approve-plan") { f.approvePlan = false; f.noApprovePlan = true; }
+    else if (a.startsWith("--no-approve-plan=")) { f.noApprovePlan = boolFlagValue(a, "--no-approve-plan"); f.approvePlan = !f.noApprovePlan; }
     else if (a === "--browser") f.browser = true;
+    else if (a.startsWith("--browser=")) f.browser = boolFlagValue(a, "--browser");
     else if (a === "--no-browser") f.browser = false;
+    else if (a.startsWith("--no-browser=")) f.browser = !boolFlagValue(a, "--no-browser");
     else if (a === "--allow-e2e") f.allowE2e = true;
+    else if (a.startsWith("--allow-e2e=")) f.allowE2e = boolFlagValue(a, "--allow-e2e");
     else if (a === "--yes" || a === "-y") f.yes = true;
+    else if (a.startsWith("--yes=")) f.yes = boolFlagValue(a, "--yes");
     else if (a === "--dry-run") f.dryRun = true;
-    else if (a.startsWith("-")) throw new Error(`Unknown flag: ${a}`);
+    else if (a.startsWith("--dry-run=")) f.dryRun = boolFlagValue(a, "--dry-run");
+    else if (a.length > 1 && a.startsWith("-")) throw new UsageError(`Unknown flag: ${a} (boolean flags accept =true/=false; for a task starting with -, use -- <task>)`);
     else f.positional.push(a);
   }
-  if (f.agent && !SPECIALISTS.includes(f.agent)) throw new Error(`--agent must be one of: ${SPECIALISTS.join(", ")}`);
   return f;
 }
 
@@ -75,7 +152,7 @@ function runOptions(flags: Flags, mode: "implement" | "plan" = "implement") {
   return {
     agent: flags.agent,
     targetCwd: resolveTargetCwd(flags.cwd ? resolve(flags.cwd) : undefined),
-    requirePlanApproval: flags.noApprovePlan ? false : flags.approvePlan ? true : undefined,
+    requirePlanApproval: flags.approvePlan,
     browserEnabled: flags.browser,
     allowE2e: flags.allowE2e,
     mode,
@@ -87,7 +164,7 @@ function printRecord(record: WorkflowRecord | null): void {
 }
 
 async function cmdRun(task: string, flags: Flags): Promise<void> {
-  if (!task.trim()) throw new Error('Usage: haqi run "<task>" [--agent karpathy|matt|pstack] [--cwd <dir>] [--mock]');
+  if (!task.trim()) throw new UsageError('Usage: haqi run "<task>" [--agent karpathy|matt|pstack] [--cwd <dir>] [--mock] (for a task starting with -, use -- <task>)');
   const controller = makeController(flags);
   const record = await controller.start(task, runOptions(flags));
   console.log(`\nRouted to ${record.agent} — ${record.routeReason}`);
@@ -96,7 +173,7 @@ async function cmdRun(task: string, flags: Flags): Promise<void> {
 }
 
 async function cmdPlan(task: string, flags: Flags): Promise<void> {
-  if (!task.trim()) throw new Error('Usage: haqi plan "<task>"');
+  if (!task.trim()) throw new UsageError('Usage: haqi plan "<task>" (for a task starting with -, use -- <task>)');
   const controller = makeController(flags);
   const record = await controller.planOnly(task, runOptions(flags, "plan"));
   console.log(`\nRouted to ${record.agent} — ${record.routeReason}\n`);
@@ -104,58 +181,127 @@ async function cmdPlan(task: string, flags: Flags): Promise<void> {
 }
 
 async function cmdResume(flags: Flags): Promise<void> {
+  assertNoPositionals("resume", flags, "Usage: haqi resume [--approve-plan|--no-approve-plan]");
   const controller = makeController(flags);
   const record = await controller.resume({ approvePlan: flags.approvePlan });
   printRecord(record);
 }
 
+/** Single-line, truncated branch for display; raw git fatal text becomes "(not a git repo)". */
+function displayBranch(preview: Awaited<ReturnType<typeof previewPr>>): string {
+  const first = (preview.branch.split(/\r?\n/)[0] ?? "").trim().slice(0, 80);
+  if (!first || /^fatal:/i.test(first) || preview.blockers.some((b) => /not a git repository/i.test(b))) {
+    return "(not a git repo)";
+  }
+  return first;
+}
+
+/** Diffstat with raw git fatal lines stripped (e.g. preview on a non-git target). */
+function cleanDiffstat(diffstat: string): string {
+  return diffstat
+    .split(/\r?\n/)
+    .filter((line) => !/^fatal:/i.test(line.trim()))
+    .join("\n")
+    .trim()
+    .slice(0, 2000);
+}
+
 async function cmdPr(flags: Flags): Promise<void> {
+  assertNoPositionals("pr", flags, "Usage: haqi pr [--yes|--dry-run]");
   const record = loadWorkflow();
   if (!record) throw new Error("No workflow. Run a task first.");
+  // Authorization is ephemeral: never let a stale persisted flag survive into a preview.
+  if (record.config.prAuthorized) {
+    record.config.prAuthorized = false;
+    saveWorkflow(record);
+  }
+  if (record.config.mode === "plan") {
+    throw new Error("Cannot create a PR for a plan-only workflow (mode=plan): nothing was implemented. Review the plan with `haqi status`, then start fresh with `haqi run` to implement.");
+  }
   if (record.state !== "awaiting_manual_review" && record.state !== "creating_pr") {
     throw new Error(`PR creation requires state=awaiting_manual_review (current: ${record.state}).`);
   }
   const preview = await previewPr(record);
-  console.log(`PR preview (branch ${preview.branch} -> ${preview.targetBranch}):`);
+  console.log(`PR preview (branch ${displayBranch(preview)} -> ${preview.targetBranch}):`);
   console.log(`  title: ${preview.title}`);
   console.log(`  files: ${preview.changedFiles.join(", ") || "(none)"}`);
-  if (preview.diffstat) console.log(preview.diffstat);
+  const diffstat = cleanDiffstat(preview.diffstat);
+  if (diffstat) console.log(diffstat);
+  // --dry-run always prints its message, even when blockers exist.
+  if (flags.dryRun) {
+    console.log("\n--dry-run: no PR created.");
+    return;
+  }
   if (preview.blockers.length) {
     console.log(`  BLOCKERS: ${preview.blockers.join("; ")}`);
     if (flags.yes) throw new Error("Cannot create PR until blockers are resolved.");
-    return;
-  }
-  if (flags.dryRun) {
-    console.log("\n--dry-run: no PR created.");
     return;
   }
   if (!flags.yes) {
     console.log("\nNo PR created. Re-run with `haqi pr --yes` to explicitly authorize push + PR creation.");
     return;
   }
-  // Explicit authorization path.
-  record.config.prAuthorized = true;
-  transition(record, "creating_pr", "explicitly authorized via `haqi pr --yes`");
+  // Explicit authorization path. prAuthorized is set ONLY immediately before
+  // createPr(record) (which requires it) and cleared in `finally` on both
+  // success and failure, so the persisted record never retains authorization.
+  if (record.state !== "creating_pr") {
+    transition(record, "creating_pr", "explicitly authorized via `haqi pr --yes`");
+  }
   saveWorkflow(record);
-  const controller = makeController(flags);
-  void controller;
+  record.config.prAuthorized = true;
   try {
     const { url } = await createPr(record);
     record.prUrl = url;
     transition(record, "completed", `PR created: ${url}`);
-    saveWorkflow(record);
     console.log(`\nPR created: ${url}`);
   } catch (err) {
     try { transition(record, "awaiting_manual_review", "PR creation failed; back to review"); } catch { /* keep state */ }
-    saveWorkflow(record);
     throw err;
+  } finally {
+    record.config.prAuthorized = false;
+    saveWorkflow(record);
   }
 }
 
+/** Spawn pi and mirror its exit: normal code, 128+signo when killed by a signal, 127 when pi cannot be found. */
+function spawnPi(args: string[], env: NodeJS.ProcessEnv, cwd: string | undefined, label: string): void {
+  const child = spawn("pi", args, { stdio: "inherit", env, cwd });
+  child.on("exit", (code, signal) => {
+    if (signal) {
+      const signo = (OS_CONSTANTS.signals as Record<string, number>)[signal];
+      process.exit(signo ? 128 + signo : 1);
+    }
+    process.exit(code ?? 0);
+  });
+  child.on("error", (err) => {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      console.error(`Failed to launch ${label}: pi not found on PATH (\`which pi\`). Install pi or fix PATH.`);
+    } else {
+      console.error(`Failed to launch ${label}: ${err.message}`);
+    }
+    process.exit(127);
+  });
+}
+
 /** Launch the user's existing `pi` binary, fully isolated to this harness. */
-function cmdPi(flags: Flags, extra: string[]): void {
-  const agent = (flags.agent ?? "main") as keyof typeof AGENTS;
+function cmdPi(flags: Flags, extra: string[], agent: AgentId = "main"): void {
   const def = AGENTS[agent];
+  if (!def) {
+    console.error(`--agent must be one of: ${Object.keys(AGENTS).join(", ")} (got "${agent}")`);
+    process.exit(2);
+  }
+  // Validate the spawn cwd ourselves (clear error) rather than letting spawn fail like a missing pi binary.
+  const spawnCwd = flags.cwd ? resolve(flags.cwd) : process.cwd();
+  let cwdOk = false;
+  try {
+    cwdOk = statSync(spawnCwd).isDirectory();
+  } catch {
+    cwdOk = false;
+  }
+  if (!cwdOk) {
+    console.error(`--cwd does not exist or is not a directory: ${spawnCwd}`);
+    process.exit(2);
+  }
   const env = { ...process.env, PI_CODING_AGENT_DIR: PATHS.agentDir, PI_OFFLINE: process.env.PI_OFFLINE ?? "1" };
   const args: string[] = [
     "--no-context-files", // no global or parent AGENTS.md discovery
@@ -165,34 +311,27 @@ function cmdPi(flags: Flags, extra: string[]): void {
     "--session-dir", join(PATHS.sessionsDir, agent),
     "--append-system-prompt", join(PATHS.agentsDir, def.promptFile),
   ];
-  // Explicit per-agent skills only (main: none). --no-skills + explicit --skill paths.
+  // Explicit per-agent skills only (main: task-routing skill only; specialists load their own sets, never main's). --no-skills + explicit --skill paths.
   args.push("--no-skills");
   if (def.skillsSubdir) {
     for (const s of loadAgentSkills(agent)) args.push("--skill", s.baseDir);
   }
-  if (flags.model) args.push("--model", flags.model);
-  if (flags.cwd) args.push("--cwd", resolve(flags.cwd));
+  // HAQI_MODEL applies in pi mode when no explicit --model was given (repeated --model: last wins, handled by the caller).
+  const model = flags.model ?? process.env.HAQI_MODEL;
+  if (model) args.push("--model", model);
+  // NOTE: no --cwd is passed to pi (pi 1.6 has no such option); the spawn cwd below already applies it.
   args.push(...extra);
   console.error(`[haqi] launching pi for agent=${agent} with PI_CODING_AGENT_DIR=${PATHS.agentDir} (isolated; global ~/.pi untouched)`);
-  const child = spawn("pi", args, { stdio: "inherit", env, cwd: flags.cwd ? resolve(flags.cwd) : process.cwd() });
-  child.on("exit", (code) => process.exit(code ?? 0));
-  child.on("error", (err) => {
-    console.error(`Failed to launch pi: ${err.message}. Is pi on PATH? (\`which pi\`)`);
-    process.exit(127);
-  });
+  spawnPi(args, env, spawnCwd, "pi");
 }
 
 function cmdAuth(extra: string[]): void {
   const env = { ...process.env, PI_CODING_AGENT_DIR: PATHS.agentDir };
-  const child = spawn("pi", ["auth", ...extra], { stdio: "inherit", env });
-  child.on("exit", (code) => process.exit(code ?? 0));
-  child.on("error", (err) => {
-    console.error(`Failed to launch pi auth: ${err.message}`);
-    process.exit(127);
-  });
+  spawnPi(["auth", ...extra], env, undefined, "pi auth");
 }
 
 async function cmdDoctor(flags: Flags): Promise<void> {
+  assertNoPositionals("doctor", flags, "Usage: haqi doctor [--cwd <dir>] [--allow-e2e]");
   const target = resolveTargetCwd(flags.cwd ? resolve(flags.cwd) : undefined);
   console.log("Haqi Harness doctor");
   console.log(`  harness root:    ${PATHS.root}`);
@@ -215,6 +354,31 @@ async function cmdDoctor(flags: Flags): Promise<void> {
   console.log(`  runtime mode:    ${flags.mock || process.env.HAQI_RUNTIME === "mock" ? "mock" : "pi-sdk"}  model: ${flags.model ?? process.env.HAQI_MODEL ?? "(first available)"}`);
 }
 
+/** Layer flags parsed from one interactive line over the `start` flags. approvePlan is tri-state: an explicit inner value (incl. false from --no-approve-plan) wins over base. */
+function mergeFlags(base: Flags, parsed: Flags): Flags {
+  const approvePlan = parsed.approvePlan ?? base.approvePlan;
+  return {
+    ...base,
+    ...parsed,
+    positional: parsed.positional,
+    mock: base.mock || parsed.mock,
+    approvePlan,
+    noApprovePlan: approvePlan === false,
+    allowE2e: base.allowE2e || parsed.allowE2e,
+    yes: base.yes || parsed.yes,
+    dryRun: base.dryRun || parsed.dryRun,
+    browser: parsed.browser ?? base.browser,
+    agent: parsed.agent ?? base.agent,
+    cwd: parsed.cwd ?? base.cwd,
+    model: parsed.model ?? base.model,
+  };
+}
+
+/** Flags for an interactive `resume ...` line: parse its tokens (exact-token --approve-plan), layered over the `start` flags. */
+function resumeFlags(base: Flags, args: string[]): Flags {
+  return { ...mergeFlags(base, parseFlags(args)), positional: [] };
+}
+
 async function cmdStart(flags: Flags): Promise<void> {
   if (!process.stdin.isTTY) {
     console.log("haqi start is interactive. Non-TTY detected — showing help. Use: haqi run \"<task>\"");
@@ -227,14 +391,19 @@ async function cmdStart(flags: Flags): Promise<void> {
   for await (const line of rl) {
     const trimmed = line.trim();
     if (!trimmed) { rl.prompt(); continue; }
-    if (trimmed === "exit" || trimmed === "quit") break;
+    if (/^(exit|quit)$/i.test(trimmed)) { rl.close(); break; }
     try {
-      const [cmd, ...rest] = trimmed.split(/\s+/);
-      const task = rest.join(" ").replace(/^"|"$/g, "");
-      if (cmd === "run") await cmdRun(task, flags);
-      else if (cmd === "plan") await cmdPlan(task, flags);
+      const [rawCmd, ...rest] = trimmed.split(/\s+/);
+      const cmd = (rawCmd ?? "").toLowerCase();
+      if (cmd === "run" || cmd === "plan") {
+        // Parse inner flags (`run --agent karpathy fix bug` works), layered over the start flags.
+        const inner = mergeFlags(flags, parseFlags(rest));
+        const task = inner.positional.join(" ").replace(/^"|"$/g, "");
+        if (cmd === "run") await cmdRun(task, inner);
+        else await cmdPlan(task, inner);
+      }
       else if (cmd === "status" || cmd === "review") printRecord(loadWorkflow());
-      else if (cmd === "resume") await cmdResume({ ...flags, approvePlan: trimmed.includes("--approve-plan") ? true : flags.approvePlan });
+      else if (cmd === "resume") await cmdResume(resumeFlags(flags, rest));
       else if (cmd === "agents") console.log(agentsSummary());
       else if (cmd === "skills") console.log(skillsSummary());
       else console.log(`Unknown command "${cmd}". Try: run/plan/status/review/resume/agents/skills/exit`);
@@ -243,6 +412,33 @@ async function cmdStart(flags: Flags): Promise<void> {
     }
     rl.prompt();
   }
+}
+
+function packageVersion(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(join(PATHS.root, "package.json"), "utf8")) as { version?: unknown };
+    if (typeof pkg.version === "string" && pkg.version) return pkg.version;
+  } catch { /* fall through */ }
+  return "unknown";
+}
+
+/**
+ * Pi passthrough flags that would override haqi's own isolation/session arguments
+ * (haqi appends its --session-dir/--skill/--no-* flags first, so a user duplicate
+ * would win). Returns the canonical flag name when a token conflicts, else null.
+ */
+const PI_CONFLICTING_FLAGS: readonly string[] = [
+  "--session-dir", "--no-extensions", "--no-skills", "--skill", "--no-context-files",
+  "--extension", "--session", "--continue", "--resume",
+  "-e", "-c", "-r", "-ne", "-ns", "-nc",
+];
+
+function conflictingPiFlag(arg: string): string | null {
+  for (const flag of PI_CONFLICTING_FLAGS) {
+    if (arg === flag) return flag;
+    if (flag.startsWith("--") && arg.startsWith(`${flag}=`)) return flag;
+  }
+  return null;
 }
 
 function printHelp(): void {
@@ -261,9 +457,12 @@ Commands:
   haqi pi --agent=main|pstack|matt|karpathy   Launch isolated pi CLI for one agent
   haqi auth [args]                    pi auth against the LOCAL agent dir (.pi-agent/auth.json)
   haqi doctor                         Isolation/runtime diagnostics
+  haqi --version                      Print version
 
 Flags: --agent <id>  --cwd <dir>  --model provider/id  --mock  --approve-plan/--no-approve-plan
        --browser/--no-browser  --allow-e2e (never needed for normal runs)
+       Boolean flags accept =true/=false (e.g. --mock=false); --approve-plan/--no-approve-plan last one wins.
+       A task starting with - : haqi run -- <task>. Global flags go after the command (haqi run --mock "<task>").
 
 Env: HAQI_MODEL, HAQI_THINKING, HAQI_MOCK=1, HAQI_BROWSER_URL, provider keys (ANTHROPIC_API_KEY, OPENAI_API_KEY, ...)
 Isolation: SDK runs use .pi-agent/ + custom ResourceLoader; global ~/.pi/agent is never read or written.`);
@@ -275,28 +474,83 @@ async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const command = argv[0] ?? "help";
   const rest = argv.slice(1);
-  let flags: Flags;
-  if (command === "pi") {
-    // Pi passthrough: only extract haqi's own flags; everything else goes to pi untouched.
-    flags = { positional: [], mock: false, noApprovePlan: false, allowE2e: false, yes: false, dryRun: false };
-    const passthrough: string[] = [];
-    for (let i = 0; i < rest.length; i++) {
-      const a = rest[i];
-      if (a === "--agent") flags.agent = rest[++i] as SpecialistId;
-      else if (a.startsWith("--agent=")) flags.agent = a.slice(8) as SpecialistId;
-      else if (a === "--cwd") flags.cwd = rest[++i];
-      else if (a.startsWith("--cwd=")) flags.cwd = a.slice(6);
-      else if (a === "--model") { flags.model = rest[++i]; }
-      else if (a.startsWith("--model=")) { flags.model = a.slice(8); }
-      else passthrough.push(a);
-    }
-    if (flags.agent && !(["main", ...SPECIALISTS] as string[]).includes(flags.agent)) {
-      console.error(`--agent must be one of: main, ${SPECIALISTS.join(", ")}`);
-      process.exit(2);
-    }
-    cmdPi(flags, passthrough);
+
+  // Pre-dispatch interception: -h/--help/help and --version before any flag parsing.
+  if (command === "help" || command === "--help" || command === "-h") {
+    printHelp();
     return;
   }
+  if (command === "--version" || command === "-v") {
+    console.log(packageVersion());
+    return;
+  }
+  // Global flags before the command are not supported: clear error with a hint (exit 2).
+  if (command.startsWith("-")) {
+    console.error(`Unknown command/flag: ${command}`);
+    console.error(`Global flags go after the command, e.g. \`haqi run --mock "<task>"\` (got \`${command} ...\`). Try \`haqi --help\`.`);
+    process.exit(2);
+  }
+
+  // `auth`: raw passthrough like `pi` — rest goes to `pi auth ...` untouched (so `auth --help` works).
+  if (command === "auth") {
+    cmdAuth(rest);
+    return;
+  }
+
+  if (command === "pi") {
+    // Pi passthrough: only extract haqi's own flags, and only before the first `--`;
+    // everything from `--` on is passed to pi verbatim.
+    // --agent is validated (against AGENTS keys incl. main) before any spawn; invalid/missing -> exit 2.
+    const flags: Flags = { positional: [], mock: false, noApprovePlan: false, allowE2e: false, yes: false, dryRun: false };
+    const passthrough: string[] = [];
+    let piAgent: AgentId = "main";
+    let afterSeparator = false;
+    try {
+      for (let i = 0; i < rest.length; i++) {
+        const a = rest[i] as string;
+        if (!afterSeparator && a === "--") {
+          afterSeparator = true;
+          passthrough.push(a);
+          continue;
+        }
+        if (afterSeparator) {
+          passthrough.push(a);
+          continue;
+        }
+        if (a === "--agent") { piAgent = parseAgentId(valueAfter(rest, i, a)); i++; }
+        else if (a.startsWith("--agent=")) piAgent = parseAgentId(a.slice(8));
+        else if (a === "--cwd") { flags.cwd = valueAfter(rest, i, a); i++; }
+        else if (a.startsWith("--cwd=")) flags.cwd = inlineValue(a, "--cwd=", "--cwd");
+        else if (a === "--model") { flags.model = valueAfter(rest, i, a); i++; }
+        else if (a.startsWith("--model=")) flags.model = inlineValue(a, "--model=", "--model");
+        else {
+          const conflict = conflictingPiFlag(a);
+          if (conflict) {
+            throw new UsageError(
+              `pi passthrough flag ${conflict} is not allowed through \`haqi pi\`: it would override haqi's isolation/session settings (haqi already passes its own). Remove ${conflict} and retry.`,
+            );
+          }
+          passthrough.push(a);
+        }
+      }
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(2);
+    }
+    cmdPi(flags, passthrough, piAgent);
+    return;
+  }
+
+  // Per-command help: `<cmd> --help` / `<cmd> -h` (before any `--` separator) prints help, exit 0.
+  for (const token of rest) {
+    if (token === "--") break;
+    if (token === "--help" || token === "-h") {
+      printHelp();
+      return;
+    }
+  }
+
+  let flags: Flags;
   try {
     flags = parseFlags(rest);
   } catch (err) {
@@ -318,6 +572,7 @@ async function main(): Promise<void> {
       break;
     case "status":
     case "review":
+      assertNoPositionals(command, flags, `Usage: haqi ${command}`);
       printRecord(loadWorkflow());
       break;
     case "pr":
@@ -333,11 +588,8 @@ async function main(): Promise<void> {
       await cmdDoctor(flags);
       break;
     case "pi":
-      // handled above (early return)
-      cmdPi(flags, rest);
-      break;
     case "auth":
-      cmdAuth(rest);
+      // handled above (early return, raw passthrough)
       break;
     case "help":
     case "--help":
@@ -353,5 +605,5 @@ async function main(): Promise<void> {
 
 main().catch((err) => {
   console.error(`\nhaqi: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
+  process.exit(err instanceof UsageError ? 2 : 1);
 });

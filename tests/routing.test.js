@@ -130,3 +130,157 @@ test("main routes to exactly one specialist (never all three)", () => {
     assert.equal(typeof d.agent, "string"); // single-valued, not a fan-out list
   }
 });
+
+// --- audit fixes ---
+
+test("negated explicit mention is ignored (Never use Pstack)", () => {
+  const d = classifyTask("Never use Pstack: fix a typo in the README");
+  assert.equal(d.agent, "karpathy");
+  assert.equal(d.explicit, false);
+  assert.ok(!d.userConstraints.includes("explicit:pstack"));
+
+  const d2 = classifyTask("Do not use Matt: fix a typo in the README");
+  assert.equal(d2.agent, "karpathy");
+  assert.equal(d2.explicit, false);
+
+  const d3 = classifyTask("Don't use Karpathy: implement a backend API endpoint");
+  assert.equal(d3.agent, "matt");
+  assert.equal(d3.explicit, false);
+  assert.ok(!d3.userConstraints.includes("explicit:karpathy"));
+
+  const d4 = classifyTask("Whether to use Pstack is unclear: fix a typo");
+  assert.equal(d4.explicit, false);
+  assert.notEqual(d4.agent, "pstack");
+});
+
+test("negated first mention does not block a later positive mention", () => {
+  const d = classifyTask("Don't use Matt, use Karpathy: fix a typo");
+  assert.equal(d.agent, "karpathy");
+  assert.equal(d.explicit, true);
+  assert.deepEqual(d.userConstraints.filter((c) => c.startsWith("explicit:")), ["explicit:karpathy"]);
+});
+
+test("explicit verbs: route to / assign / let ... handle / have ... handle / using", () => {
+  const routed = classifyTask("Route to Pstack: large architecture migration across multiple components");
+  assert.equal(routed.agent, "pstack");
+  assert.equal(routed.explicit, true);
+
+  const assigned = classifyTask("Assign this task to Matt: implement a backend API endpoint");
+  assert.equal(assigned.agent, "matt");
+  assert.equal(assigned.explicit, true);
+
+  const letHandle = classifyTask("Let Karpathy handle this: fix a typo");
+  assert.equal(letHandle.agent, "karpathy");
+  assert.equal(letHandle.explicit, true);
+
+  const haveHandle = classifyTask("Have Pstack handle this large migration");
+  assert.equal(haveHandle.agent, "pstack");
+  assert.equal(haveHandle.explicit, true);
+
+  const using = classifyTask("Using Matt Pocock for this backend feature");
+  assert.equal(using.agent, "matt");
+  assert.equal(using.explicit, true);
+});
+
+test("flag --agent wins over text mention and emits exactly one explicit constraint", () => {
+  const d = classifyTask("Use Pstack to handle this large migration", "karpathy");
+  assert.equal(d.agent, "karpathy");
+  assert.equal(d.explicit, true);
+  assert.deepEqual(d.userConstraints.filter((c) => c.startsWith("explicit:")), ["explicit:karpathy"]);
+});
+
+test("stemming: gerunds and plurals still signal (rewriting / endpoints / migrating / test-driven)", () => {
+  const rewriting = classifyTask("Rewriting entire backend");
+  assert.equal(rewriting.agent, "pstack");
+  assert.ok(rewriting.scores.pstack >= 3);
+
+  const endpoints = classifyTask("Add endpoints for user profiles");
+  assert.equal(endpoints.agent, "matt");
+  assert.ok(endpoints.scores.matt >= 2);
+
+  const migrating = classifyTask("Migrating the platform and redesigning services across multiple components");
+  assert.equal(migrating.agent, "pstack");
+
+  const tdd = classifyTask("Implementing new features test-driven with regression tests first");
+  assert.equal(tdd.agent, "matt");
+  assert.ok(tdd.scores.matt >= 3);
+});
+
+test("no karpathy veto: strictly-top karpathy wins despite pstack >= 3; ties go to matt", () => {
+  const d = classifyTask("large button typo");
+  assert.equal(d.agent, "karpathy");
+  assert.ok(d.scores.pstack >= 3);
+  assert.ok(d.scores.karpathy > d.scores.pstack);
+
+  const tie = classifyTask("large typo");
+  assert.equal(tie.agent, "matt");
+  assert.equal(tie.ambiguous, true);
+  assert.equal(tie.clarificationNeeded, true);
+});
+
+test("single weak signal (just) and long-task bonus alone never route away from matt", () => {
+  const d = classifyTask("just update it");
+  assert.equal(d.agent, "matt");
+  assert.equal(d.clarificationNeeded, true);
+
+  const longTask = "just update it and tell me what happens next please look at this over there ".repeat(10);
+  assert.ok(longTask.length > 400);
+  const d2 = classifyTask(longTask);
+  assert.equal(d2.agent, "matt");
+  assert.equal(d2.clarificationNeeded, true);
+});
+
+test("HIGH_RISK_RE: bounded auth and credential/data terms", () => {
+  assert.equal(classifyTask("author biography").risk, "low");
+  assert.equal(classifyTask("password reset for a user account").risk, "high");
+  assert.equal(classifyTask("OAuth login flow").risk, "high");
+  assert.equal(classifyTask("Drop users database").risk, "high");
+  assert.equal(classifyTask("Delete the users table").risk, "high");
+  assert.equal(classifyTask("Truncate dataset before reload").risk, "high");
+});
+
+test("classification/complexity/risk derive from signals, not the chosen agent", () => {
+  const d = classifyTask("Fix a typo", "pstack");
+  assert.equal(d.selectedSpecialist, "pstack");
+  assert.equal(d.agent, "pstack");
+  assert.equal(d.classification, "trivial");
+  assert.equal(d.complexity, "low");
+  assert.equal(d.risk, "low");
+
+  const d2 = classifyTask("Large architecture migration across multiple components", "karpathy");
+  assert.equal(d2.selectedSpecialist, "karpathy");
+  assert.equal(d2.classification, "complex");
+  assert.equal(d2.complexity, "high");
+  assert.equal(d2.risk, "medium");
+
+  const d3 = classifyTask("Implement backend API endpoint with regression tests");
+  assert.equal(d3.classification, "normal");
+  assert.equal(d3.complexity, "medium");
+  assert.equal(d3.risk, "medium"); // matt score >= 3
+});
+
+test("plan-only / investigate-only allow intervening words and curly apostrophes", () => {
+  assert.ok(classifyTask("Plan this, but don’t code yet: backend feature").userConstraints.includes("plan-only"));
+  assert.ok(classifyTask("Plan but do not write code: API endpoint design").userConstraints.includes("plan-only"));
+  assert.ok(classifyTask("Investigate the cache issue without implementing a fix").userConstraints.includes("investigate-only"));
+  assert.ok(classifyTask("Investigate why totals are wrong; do not write code").userConstraints.includes("investigate-only"));
+});
+
+test("whitespace and unicode dashes are normalized before scoring", () => {
+  const multiline = classifyTask("Add a new\nendpoint for invoices");
+  assert.equal(multiline.agent, "matt");
+  assert.ok(multiline.scores.matt >= 4); // add.*endpoint pattern matches across the newline
+
+  const dash = classifyTask("Fix the bug with test—driven regression checks");
+  assert.equal(dash.agent, "matt");
+  assert.ok(dash.scores.matt >= 3);
+});
+
+test("rename is only a karpathy signal for label/text/button/file context", () => {
+  const label = classifyTask("rename the submit button label");
+  assert.equal(label.agent, "karpathy");
+
+  const apiField = classifyTask("Rename userProfile API field");
+  assert.equal(apiField.agent, "matt");
+  assert.ok(apiField.scores.matt > apiField.scores.karpathy);
+});

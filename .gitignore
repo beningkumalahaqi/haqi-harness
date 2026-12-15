@@ -6,6 +6,10 @@ vendor/
 state/
 logs/
 .env
+.env.*
+!.env.example
+*.key
+*.pem
 *.log
 .DS_Store
 .workflow.tmp.json
