@@ -34,7 +34,7 @@ after(() => {
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
-const { createGuardedToolDefinitions } = await import("../dist/runtime/pi-runtime.js");
+const { createGuardedToolDefinitions, PiSdkRunner } = await import("../dist/runtime/pi-runtime.js");
 const { PATHS } = await import("../dist/paths.js");
 const { HarnessLogger } = await import("../dist/logger.js");
 
@@ -107,10 +107,8 @@ test("guarded read denies a hardlink to the isolated auth.json under an innocent
   assert.equal(toolText(res).includes("SECRET_AUTH_TOKEN_VALUE"), false);
 });
 
-// TODO: HAQI_PROMPT_TIMEOUT_MS (pi-runtime.ts promptTimeoutMs + session.prompt
-// race) cannot be unit-tested without an injectable fake session / a model;
-// promptTimeoutMs is not exported. Revisit if a session factory is injected.
-test.skip("prompt timeout aborts a hung session (HAQI_PROMPT_TIMEOUT_MS) — needs injectable fake session", () => {});
+// Prompt-timeout tests (HAQI_PROMPT_TIMEOUT_MS) live at the end of this file:
+// they drive PiSdkRunner with a faux provider via the modelRuntime seam.
 
 test("logger redacts secrets in the JSONL file but the sink still receives the original event", () => {
   const dir = makeTmp("haqi-logger-");
@@ -353,4 +351,110 @@ test("logger does not hang on a pre-planted FIFO log path", () => {
   } finally {
     rmSync(fifoPath, { force: true });
   }
+});
+
+// --- prompt timeout (HAQI_PROMPT_TIMEOUT_MS) via faux provider ----------------
+// PiSdkRunner is driven with an injected ModelRuntime carrying a faux
+// provider (PiRuntimeOptions.modelRuntime seam). The factory branches on
+// model.id; each call consumes one scripted step from the faux queue.
+
+const { ModelRuntime } = await import("@earendil-works/pi-coding-agent");
+const { fauxProvider, fauxAssistantMessage } = await import("@earendil-works/pi-ai/providers/faux");
+
+const fauxFactory = (_context, options, _state, model) => {
+  const signal = options?.signal;
+  switch (model?.id) {
+    case "hang-ignore":
+      return new Promise(() => {}); // never settles, even on abort
+    case "hang-respect":
+      // Resolves (empty) only when the abort signal fires; never otherwise.
+      return new Promise((resolve) => {
+        if (!signal) return;
+        if (signal.aborted) resolve(fauxAssistantMessage(""));
+        else signal.addEventListener("abort", () => resolve(fauxAssistantMessage("")), { once: true });
+      });
+    case "short-respect":
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(fauxAssistantMessage("slow hello")), 300);
+        signal?.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            resolve(fauxAssistantMessage(""));
+          },
+          { once: true },
+        );
+      });
+    default:
+      return fauxAssistantMessage("hello faux");
+  }
+};
+
+const faux = fauxProvider({
+  api: "faux",
+  provider: "faux",
+  models: [{ id: "hello" }, { id: "hang-respect" }, { id: "hang-ignore" }, { id: "short-respect" }],
+});
+faux.setResponses(Array.from({ length: 32 }, () => fauxFactory));
+// Own auth/models paths: PATHS.authPath is polluted with garbage content by
+// the hardlink test above, which would poison runtime auth resolution.
+const fauxHome = makeTmp("haqi-faux-home-");
+const fauxRuntime = await ModelRuntime.create({ authPath: join(fauxHome, "auth.json"), modelsPath: join(fauxHome, "models.json") });
+fauxRuntime.registerNativeProvider(faux.provider);
+
+async function runFaux(modelId, timeoutMs) {
+  const prev = process.env.HAQI_PROMPT_TIMEOUT_MS;
+  process.env.HAQI_PROMPT_TIMEOUT_MS = String(timeoutMs);
+  const runner = new PiSdkRunner({ model: `faux/${modelId}`, modelRuntime: fauxRuntime });
+  const target = makeTmp("haqi-timeout-target-");
+  const t0 = Date.now();
+  try {
+    const result = await runner.run({
+      agentId: "matt",
+      phase: "investigate",
+      task: "say hello",
+      targetCwd: target,
+      workflowId: "wf-prompt-timeout-test",
+    });
+    return { elapsed: Date.now() - t0, result };
+  } catch (error) {
+    return { elapsed: Date.now() - t0, error };
+  } finally {
+    if (prev === undefined) delete process.env.HAQI_PROMPT_TIMEOUT_MS;
+    else process.env.HAQI_PROMPT_TIMEOUT_MS = prev;
+  }
+}
+
+test("prompt timeout: normal faux response resolves quickly with its text", async () => {
+  const { elapsed, result, error } = await runFaux("hello", 5000);
+  assert.equal(error, undefined, `expected success, got ${error}`);
+  assert.ok(result.text.includes("hello faux"), `expected faux text, got ${JSON.stringify(result.text)}`);
+  assert.ok(elapsed < 5000, `normal response must be fast, took ${elapsed}ms`);
+});
+
+test("prompt timeout: 300ms response resolves with timeout 0 (disabled) but rejects at 100ms", async () => {
+  const disabled = await runFaux("short-respect", 0);
+  assert.equal(disabled.error, undefined, `timeout=0 must disable, got ${disabled.error}`);
+  assert.ok(disabled.result.text.includes("slow hello"));
+
+  const timed = await runFaux("short-respect", 100);
+  assert.ok(timed.error, "300ms response with a 100ms timeout must reject");
+  assert.match(String(timed.error?.message ?? timed.error), /timed out/);
+  assert.ok(timed.elapsed < 5000, `must reject fast, took ${timed.elapsed}ms`);
+});
+
+test("prompt timeout: hang-respect (settles empty on abort) still rejects /timed out/ at 200ms", async () => {
+  const { elapsed, error } = await runFaux("hang-respect", 200);
+  assert.ok(error, "a prompt that settles empty on abort must not resolve as success after timeout");
+  assert.match(String(error?.message ?? error), /timed out/);
+  assert.ok(elapsed < 5000, `must reject quickly, took ${elapsed}ms`);
+});
+
+test("prompt timeout: hang-ignore (never settles) rejects after abort+settle grace", async () => {
+  const { elapsed, error } = await runFaux("hang-ignore", 200);
+  assert.ok(error, "a never-settling prompt must reject, not hang forever");
+  assert.match(String(error?.message ?? error), /timed out/);
+  // 200ms timeout + 10s abort grace + 5s settle grace ≈ 15.2s by design.
+  assert.ok(elapsed < 20_000, `must reject within the grace budget, took ${elapsed}ms`);
+  assert.ok(elapsed >= 4000, `must actually wait out the grace, took ${elapsed}ms`);
 });

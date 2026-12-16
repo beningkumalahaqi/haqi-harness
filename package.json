@@ -7,17 +7,21 @@
   "bin": { "haqi": "./dist/cli.js" },
   "files": ["dist", "skills", "agents", "workflows", ".pi", ".pi-agent/settings.json", "README.md", "AGENTS.md"],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node --input-type=commonjs -e \"try{require('node:fs').chmodSync('dist/cli.js',0o755)}catch{}\"",
     "postbuild": "node --input-type=commonjs -e \"try{require('node:fs').chmodSync('dist/cli.js',0o755)}catch{}\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test \"tests/*.test.js\"",
     "start": "node ./dist/cli.js"
   },
-  "engines": { "node": ">=22.19.0" },
+  "engines": { "node": ">=22.19.0", "npm": ">=10" },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "^1.6.0"
+    "@earendil-works/pi-coding-agent": "1.10.0"
+  },
+  "overrides": {
+    "minimatch": "^11.0.10"
   },
   "devDependencies": {
+    "@earendil-works/pi-ai": "^1.10.0",
     "typescript": "^5.9.0",
     "@types/node": "^24.0.0"
   }

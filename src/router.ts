@@ -35,7 +35,7 @@ const PSTACK_SIGNALS: Array<[RegExp, number, string]> = [
   [/\b(?:multiple\s+components?|across\s+(?:the|multiple|all)|refactor\w*\s+(?:the\s+)?whole|investigat\w*\s+(?:the\s+)?whole|entire|whole|broad(?:ly|en|ened|ening)?)\b/i, 2, "broad multi-component scope"],
   [/(?:\bcomplex\s+(?:bug\w*|investigat\w*|issue\w*)\b|\broot\s+cause\s+across\b|\bsystematic\w*\b)/i, 2, "complex investigation"],
   [/\b(?:playbook\w*|lifecycle|swarm\w*|arena)\b/i, 1, "explicit comprehensive workflow"],
-  // NOTE: frontend+backend+infra co-occurrence is checked indexOf-based (see spanOccurrences); an unbounded `.*.*` chain here was quadratic (ReDoS).
+  // NOTE: frontend+backend+infra co-occurrence is checked with a linear anchor scan (see spanOccurrences); an unbounded `.*.*` chain here was quadratic (ReDoS).
   [/\b(?:spann\w*|full[- ]stack\w*|multiple\s+subsystems?)\b/i, 2, "spans multiple subsystems"],
 ];
 
@@ -105,13 +105,20 @@ const SIGNAL_NEG_RE = /\b(?:never|don'?t|do\s+not|not|no|without|avoid|refrain\s
 
 // Scoring runs on at most this many normalized chars; signals past the cap are ignored for
 // scoring, but explicit mentions and high-risk terms are scanned on the full text, and the
-// decision reports `truncated` so callers can see the cap was hit.
+// decision reports `truncated` so callers can see the cap was hit. The cap is measured on the
+// NORMALIZED task (post-NFKC/NFKD/homoglyph folding and whitespace collapse), not the raw
+// input: NFKC expansion (e.g. ligatures) can push a raw <cap task over it, and mark-stripping /
+// whitespace collapse can pull a raw >cap task under it. `truncated` reports exactly that.
 const MAX_SCORED_CHARS = 50_000;
 // Signal suppression window: a negation suppresses hits within this many tokens after it, same segment.
 const SIGNAL_NEG_WINDOW = 6;
 // Chain suppression: a suppressed hit also suppresses signal hits within this many tokens after it
 // (same segment), so stacked modifiers ("comprehensive redesign") cannot escape the window.
+// A chain-suppressed hit does NOT re-arm the chain anchor, and chain suppression may not extend
+// past SIGNAL_CHAIN_HORIZON tokens after the originating negation's end token (neg window 6 +
+// at most 6 more); both bounds stop indefinite ping-pong through spaced signal words.
 const SIGNAL_CHAIN_WINDOW = 3;
+const SIGNAL_CHAIN_HORIZON = 12;
 // frontend/backend/infra co-occurrence: all three anchors within this many chars (any order).
 const SPAN_WINDOW_CHARS = 200;
 
@@ -217,12 +224,12 @@ function buildNegationIndex(text: string, re: RegExp, mode: "signal" | "mention"
   return { segmentAt, tokens, events };
 }
 
-/** True if an active negation ends at or before `pos`, in the same segment, within `maxTokenDistance` tokens of the token at `pos`.
+/** End token of the negation suppressing `pos` (same segment, within `maxTokenDistance`), or -1.
  * `resetAfterToken`: negations ending at/before that token index do not suppress (a purpose-`to`
  * boundary intervenes — see classifyTask); -1 disables the reset. */
-function isSuppressed(idx: NegationIndex, pos: number, maxTokenDistance: number, minPos = 0, resetAfterToken = -1): boolean {
+function suppressingNegEndToken(idx: NegationIndex, pos: number, maxTokenDistance: number, minPos = 0, resetAfterToken = -1): number {
   const hitToken = tokenIndexAt(idx.tokens, pos);
-  if (hitToken < 0) return false;
+  if (hitToken < 0) return -1;
   let lo = 0, hi = idx.events.length;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
@@ -235,16 +242,20 @@ function isSuppressed(idx: NegationIndex, pos: number, maxTokenDistance: number,
     if (ev.start < minPos) break;
     if (hitToken - ev.endToken > maxTokenDistance) break;
     if (ev.segment !== hitSegment) break;
-    return true;
+    return ev.endToken;
   }
-  return false;
+  return -1;
 }
 
-/** True if any negation ends before `toTokenIdx` within `maxTokenDistance` of the hit at `pos`,
- * ignoring segments (used for the specialist+to asymmetric rule, where a segment break intervenes). */
-function hasNegBeforeToken(idx: NegationIndex, pos: number, maxTokenDistance: number, toTokenIdx: number): boolean {
+function isSuppressed(idx: NegationIndex, pos: number, maxTokenDistance: number, minPos = 0, resetAfterToken = -1): boolean {
+  return suppressingNegEndToken(idx, pos, maxTokenDistance, minPos, resetAfterToken) >= 0;
+}
+
+/** End token of any negation ending before `toTokenIdx` within `maxTokenDistance` of the hit at
+ * `pos`, ignoring segments (specialist+to asymmetric rule, where a segment break intervenes), or -1. */
+function negBeforeTokenEndToken(idx: NegationIndex, pos: number, maxTokenDistance: number, toTokenIdx: number): number {
   const hitToken = tokenIndexAt(idx.tokens, pos);
-  if (hitToken < 0) return false;
+  if (hitToken < 0) return -1;
   let lo = 0, hi = idx.events.length;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
@@ -253,25 +264,30 @@ function hasNegBeforeToken(idx: NegationIndex, pos: number, maxTokenDistance: nu
   for (let i = lo - 1; i >= 0; i--) {
     const ev = idx.events[i]!;
     if (hitToken - ev.endToken > maxTokenDistance) break;
-    if (ev.endToken < toTokenIdx) return true;
+    if (ev.endToken < toTokenIdx) return ev.endToken;
   }
-  return false;
+  return -1;
 }
 
-/** Linear indexOf scan: positions where all three anchors occur within SPAN_WINDOW_CHARS (any order).
+
+interface SpanCandidate { pos: number; anchors: number[] }
+
+/** Linear scan: windows where all three anchors occur within SPAN_WINDOW_CHARS (any order).
  * Replaces the old `frontend.*backend.*infra` regex, whose backtracking was quadratic on
- * anchor-dense text. Returns one window-start position per qualifying window step. */
-function spanOccurrences(lowerText: string): number[] {
-  const kinds = ["frontend", "backend", "infra"] as const;
+ * anchor-dense text. Anchors are token-boundaried (`\bword\b`, plurals allowed; `infra` only as
+ * a whole token or as `infrastructure`), so "infrared" and a fused "frontendbackendinfra" token
+ * do not count. Each candidate carries the positions of one constituting anchor per kind, so
+ * suppression can be judged per anchor (a negated anchor anywhere in the window kills the span). */
+function spanOccurrences(lowerText: string): SpanCandidate[] {
+  const patterns: Array<RegExp> = [/\bfrontends?\b/g, /\bbackends?\b/g, /\binfra(?:structure)?s?\b/g];
   const anchors: Array<{ pos: number; kind: number }> = [];
-  for (let k = 0; k < kinds.length; k++) {
-    const needle = kinds[k]!;
-    for (let p = lowerText.indexOf(needle); p >= 0; p = lowerText.indexOf(needle, p + needle.length)) {
-      anchors.push({ pos: p, kind: k });
+  for (let k = 0; k < patterns.length; k++) {
+    for (const m of lowerText.matchAll(patterns[k]!)) {
+      anchors.push({ pos: m.index ?? 0, kind: k });
     }
   }
   anchors.sort((a, b) => a.pos - b.pos);
-  const out: number[] = [];
+  const out: SpanCandidate[] = [];
   const counts = [0, 0, 0];
   let have = 0, left = 0;
   for (let right = 0; right < anchors.length; right++) {
@@ -280,7 +296,15 @@ function spanOccurrences(lowerText: string): number[] {
     counts[ra.kind] = counts[ra.kind]! + 1;
     while (have === 3) {
       const la = anchors[left]!;
-      if (ra.pos - la.pos <= SPAN_WINDOW_CHARS) out.push(la.pos);
+      if (ra.pos - la.pos <= SPAN_WINDOW_CHARS) {
+        const seen = [false, false, false];
+        const positions: number[] = [];
+        for (let i = left; i <= right && positions.length < 3; i++) {
+          const a = anchors[i]!;
+          if (!seen[a.kind]) { seen[a.kind] = true; positions.push(a.pos); }
+        }
+        out.push({ pos: la.pos, anchors: positions });
+      }
       counts[la.kind] = counts[la.kind]! - 1;
       if (counts[la.kind] === 0) have--;
       left++;
@@ -405,8 +429,21 @@ function detectConstraints(fullNormalized: string): { constraints: string[]; exp
  */
 export function classifyTask(task: string, explicitAgent?: SpecialistId): RouteDecision {
   const fullText = normalizeTask(task);
+  // Post-normalization length vs the cap (see MAX_SCORED_CHARS): NFKC expansion/contraction
+  // and whitespace collapse mean this can differ from the raw input length either way.
   const truncated = fullText.length > MAX_SCORED_CHARS;
-  const text = fullText.slice(0, MAX_SCORED_CHARS);
+  // Extend the scored slice to the end of a token straddling the cap (bounded by that token's
+  // length), so a signal token that starts before the cap is scored whole instead of sliced
+  // mid-word and lost. `truncated` still reports the cap was exceeded.
+  let scoredEnd = Math.min(fullText.length, MAX_SCORED_CHARS);
+  if (truncated) {
+    const before = fullText.charAt(MAX_SCORED_CHARS - 1), atCap = fullText.charAt(MAX_SCORED_CHARS);
+    if (before && atCap && !/\s/.test(before) && !/\s/.test(atCap)) {
+      scoredEnd = MAX_SCORED_CHARS + 1;
+      while (scoredEnd < fullText.length && !/\s/.test(fullText.charAt(scoredEnd))) scoredEnd++;
+    }
+  }
+  const text = fullText.slice(0, scoredEnd);
   // Signals score on quote-stripped text so quoted negations/examples cannot suppress or create hits.
   // Scoring regexes see a space-substituted copy (underscores preserved for tokenize/segments);
   // substitution is 1 char -> 1 char, so positions align between the two copies.
@@ -418,7 +455,7 @@ export function classifyTask(task: string, explicitAgent?: SpecialistId): RouteD
 
   // Collect every signal occurrence, then judge suppression in document order so chain
   // propagation and purpose-`to` resets see hits in the order they appear in the text.
-  interface Occurrence { pos: number; tokenIdx: number; rowKey: string; agent: SpecialistId; weight: number; label: string }
+  interface Occurrence { pos: number; tokenIdx: number; rowKey: string; agent: SpecialistId; weight: number; label: string; singleToken: boolean; spanAnchors?: number[] }
   const occurrences: Occurrence[] = [];
   const rowMeta = new Map<string, { agent: SpecialistId; weight: number; label: string }>();
   const collect = (table: Array<[RegExp, number, string]>, agent: SpecialistId) => {
@@ -429,7 +466,7 @@ export function classifyTask(task: string, explicitAgent?: SpecialistId): RouteD
       for (const m of scoreText.matchAll(globalRe)) {
         const at = m.index ?? 0;
         const tokenIdx = tokenIndexAt(negIndex.tokens, at);
-        if (tokenIdx >= 0) occurrences.push({ pos: at, tokenIdx, rowKey, agent, weight: w, label });
+        if (tokenIdx >= 0) occurrences.push({ pos: at, tokenIdx, rowKey, agent, weight: w, label, singleToken: !/\s/.test(m[0]) });
       }
     }
   };
@@ -440,9 +477,9 @@ export function classifyTask(task: string, explicitAgent?: SpecialistId): RouteD
   {
     const rowKey = `pstack#${rowMeta.size}`;
     rowMeta.set(rowKey, { agent: "pstack", weight: 2, label: "spans multiple subsystems" });
-    for (const at of spanOccurrences(scoreText.toLowerCase())) {
-      const tokenIdx = tokenIndexAt(negIndex.tokens, at);
-      if (tokenIdx >= 0) occurrences.push({ pos: at, tokenIdx, rowKey, agent: "pstack", weight: 2, label: "spans multiple subsystems" });
+    for (const cand of spanOccurrences(scoreText.toLowerCase())) {
+      const tokenIdx = tokenIndexAt(negIndex.tokens, cand.pos);
+      if (tokenIdx >= 0) occurrences.push({ pos: cand.pos, tokenIdx, rowKey, agent: "pstack", weight: 2, label: "spans multiple subsystems", singleToken: false, spanAnchors: cand.anchors });
     }
   }
   occurrences.sort((a, b) => a.tokenIdx - b.tokenIdx || a.pos - b.pos);
@@ -452,6 +489,8 @@ export function classifyTask(task: string, explicitAgent?: SpecialistId): RouteD
   // typo": redesign suppressed, typo scores). Tradeoff (documented): after specialist+to, the
   // FIRST following token stays suppressed by a pre-`to` negation ("don't use pstack to redesign"
   // -> redesign suppressed + chain), while later tokens score ("…to fix typo" -> typo scores).
+  // The first-token rule applies only to SINGLE-token matches: a multi-token purpose match
+  // starting at that token ("…to fix the bug") scores like the `quickly fix the bug` variant.
   const tokens = negIndex.tokens;
   const specialistToTokens = new Set<number>();
   for (let i = 1; i < tokens.length; i++) {
@@ -463,6 +502,9 @@ export function classifyTask(task: string, explicitAgent?: SpecialistId): RouteD
   const suppressedTokens = new Set<number>();
   let lastSuppressedToken = -1;
   let lastSuppressedPos = -1;
+  // End token of the negation originating the current chain; chain suppression cannot
+  // reach past chainOriginToken + SIGNAL_CHAIN_HORIZON.
+  let chainOriginToken = -1;
   let resetAfterToken = -1;
   let scanToken = -1;
   for (const occ of occurrences) {
@@ -472,22 +514,59 @@ export function classifyTask(task: string, explicitAgent?: SpecialistId): RouteD
         resetAfterToken = Math.max(resetAfterToken, t);
         lastSuppressedToken = -1;
         lastSuppressedPos = -1;
+        chainOriginToken = -1;
       }
     }
     scanToken = Math.max(scanToken, occ.tokenIdx - 1);
-    const seg = negIndex.segmentAt[occ.pos] ?? 0;
-    let suppressed = isSuppressed(negIndex, occ.pos, SIGNAL_NEG_WINDOW, 0, resetAfterToken);
-    if (!suppressed && firstAfterSpecialistTo.has(occ.tokenIdx)) {
-      suppressed = hasNegBeforeToken(negIndex, occ.pos, SIGNAL_NEG_WINDOW, occ.tokenIdx - 1);
+    // Direct negation suppression, with the originating negation's end token. Span
+    // candidates are judged per constituting anchor: any suppressed anchor kills the span.
+    let suppressed = false;
+    let directNegEnd = -1;
+    let directTokenIdx = -1;
+    let directPos = -1;
+    if (occ.spanAnchors) {
+      for (const ap of occ.spanAnchors) {
+        let negEnd = suppressingNegEndToken(negIndex, ap, SIGNAL_NEG_WINDOW, 0, resetAfterToken);
+        const at = tokenIndexAt(tokens, ap);
+        if (negEnd < 0 && firstAfterSpecialistTo.has(at)) {
+          negEnd = negBeforeTokenEndToken(negIndex, ap, SIGNAL_NEG_WINDOW, at - 1);
+        }
+        if (negEnd >= 0) { suppressed = true; directNegEnd = negEnd; directTokenIdx = at; directPos = ap; break; }
+      }
+    } else {
+      let negEnd = suppressingNegEndToken(negIndex, occ.pos, SIGNAL_NEG_WINDOW, 0, resetAfterToken);
+      if (negEnd < 0 && occ.singleToken && firstAfterSpecialistTo.has(occ.tokenIdx)) {
+        negEnd = negBeforeTokenEndToken(negIndex, occ.pos, SIGNAL_NEG_WINDOW, occ.tokenIdx - 1);
+      }
+      if (negEnd >= 0) { suppressed = true; directNegEnd = negEnd; directTokenIdx = occ.tokenIdx; directPos = occ.pos; }
     }
-    if (!suppressed && lastSuppressedToken >= 0 && occ.tokenIdx - lastSuppressedToken <= SIGNAL_CHAIN_WINDOW &&
-      (negIndex.segmentAt[lastSuppressedPos] ?? 0) === seg) {
-      suppressed = true;
+    if (!suppressed && lastSuppressedToken >= 0) {
+      const lastSeg = negIndex.segmentAt[lastSuppressedPos] ?? 0;
+      const targets: Array<{ pos: number; tokenIdx: number }> = occ.spanAnchors
+        ? occ.spanAnchors.map((ap) => ({ pos: ap, tokenIdx: tokenIndexAt(tokens, ap) }))
+        : [{ pos: occ.pos, tokenIdx: occ.tokenIdx }];
+      for (const tgt of targets) {
+        // >= 0: a span's directly-suppressed anchor can sit ahead of not-yet-processed
+        // occurrences between the span's first anchor and that anchor; those earlier
+        // tokens must not be chain-suppressed backwards.
+        if (tgt.tokenIdx >= lastSuppressedToken && tgt.tokenIdx - lastSuppressedToken <= SIGNAL_CHAIN_WINDOW &&
+          tgt.tokenIdx <= chainOriginToken + SIGNAL_CHAIN_HORIZON &&
+          (negIndex.segmentAt[tgt.pos] ?? 0) === lastSeg) {
+          suppressed = true;
+          break;
+        }
+      }
     }
     if (suppressed) {
       suppressedTokens.add(occ.tokenIdx);
-      lastSuppressedToken = occ.tokenIdx;
-      lastSuppressedPos = occ.pos;
+      if (occ.spanAnchors) for (const ap of occ.spanAnchors) suppressedTokens.add(tokenIndexAt(tokens, ap));
+      // Only a directly-negated hit anchors (and originates) a chain; a chain-suppressed
+      // hit must not re-arm it, or suppression ping-pongs indefinitely token by token.
+      if (directNegEnd >= 0) {
+        lastSuppressedToken = directTokenIdx;
+        lastSuppressedPos = directPos;
+        chainOriginToken = directNegEnd;
+      }
     } else {
       rowHit.add(occ.rowKey);
     }

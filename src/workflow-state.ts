@@ -124,16 +124,10 @@ export function newWorkflowId(): string {
  * Create a fresh record. `state`/`history`/`rev` are harness-owned: callers cannot
  * inject a mid-lifecycle state (that would bypass every transition gate), so they
  * are excluded at type level and forced again after the spread at runtime.
- * `revFloor` (init-only, not stored on the record) seeds `rev` above 0 — used when a
- * new workflow supersedes an archived one whose rev CAS in saveWorkflow must not regress.
  */
 export function createRecord(
-  init: Partial<Omit<WorkflowRecord, "state" | "history" | "rev">> & Pick<WorkflowRecord, "task" | "targetCwd" | "config"> & { revFloor?: number },
+  init: Partial<Omit<WorkflowRecord, "state" | "history" | "rev">> & Pick<WorkflowRecord, "task" | "targetCwd" | "config">,
 ): WorkflowRecord {
-  const { revFloor, ...rest } = init;
-  if (revFloor !== undefined && (!Number.isInteger(revFloor) || revFloor < 0)) {
-    throw new Error(`revFloor must be a non-negative integer, got ${JSON.stringify(revFloor)}`);
-  }
   const now = new Date().toISOString();
   return {
     id: newWorkflowId(),
@@ -144,10 +138,10 @@ export function createRecord(
     changedFiles: [],
     createdAt: now,
     updatedAt: now,
-    ...rest,
+    ...init,
     state: "idle",
     history: [{ state: "idle", at: now }],
-    rev: revFloor ?? 0,
+    rev: 0,
   };
 }
 
@@ -202,6 +196,8 @@ const WORKFLOW_LOCK_FUTURE_STALE_MS = 30_000;
 const WORKFLOW_RUNLOCK_FUTURE_STALE_MS = 60_000;
 const WORKFLOW_RUNLOCK_POLL_MS = 25;
 const WORKFLOW_RUNLOCK_HEARTBEAT_MS = 10_000;
+/** Max time outermost release waits for detached re-entrant branches to drain before unlinking. */
+const WORKFLOW_RUNLOCK_CLOSE_DRAIN_MS = 30_000;
 
 function workflowLockPath(): string {
   return join(PATHS.stateDir, "workflow.lock");
@@ -309,7 +305,24 @@ function publishLockFile(lockPath: string, content: string): number | null {
         fd = undefined;
         rmSync(tmpPath, { force: true });
         fd = openSync(lockPath, "wx");
-        writeFileSync(fd, content);
+        try {
+          writeFileSync(fd, content);
+        } catch (writeErr) {
+          // We created this lockfile (wx succeeded): close + unlink so a
+          // failed write cannot orphan an empty lock for the stale window.
+          try {
+            closeSync(fd);
+          } catch {
+            /* already closed */
+          }
+          fd = undefined;
+          try {
+            rmSync(lockPath, { force: true });
+          } catch {
+            /* best-effort cleanup; rethrowing the write error below */
+          }
+          throw writeErr;
+        }
         return fd;
       }
       closeSync(fd);
@@ -397,12 +410,26 @@ function releaseWorkflowLock(lock: AcquiredLock): void {
 
 /**
  * Held run-lock state for the current async context (re-entrancy): nested
- * withWorkflowLock calls inheriting this store bump `depth` and run immediately
- * instead of deadlocking against their own file lock for 5s. Only the outermost
- * acquire publishes the file lock / heartbeat and releases them. Independent
- * async contexts have no store and contend on the file lock as usual.
+ * withWorkflowLock calls inheriting this store bump `depth`/`activeCount` and
+ * run immediately instead of deadlocking against their own file lock for 5s.
+ * Only the outermost acquire publishes the file lock / heartbeat and releases
+ * them. Independent async contexts have no store and contend on the file lock
+ * as usual. `generation` is bumped when the store closes (and again on
+ * release); `closing` rejects NEW nested entries while outermost release
+ * drains still-active (possibly detached) nested executions; after
+ * `released`, inheriting contexts fall through to the normal acquire path.
  */
-const runLockAls = new AsyncLocalStorage<{ token: string; depth: number }>();
+interface RunLockStore {
+  token: string;
+  depth: number;
+  generation: number;
+  /** Live executions inside the lock: 1 outermost + every re-entrant entry not yet finished. */
+  activeCount: number;
+  closing: boolean;
+  released: boolean;
+}
+
+const runLockAls = new AsyncLocalStorage<RunLockStore>();
 
 /**
  * Cross-process run lock: serializes whole workflow operations (start/resume/
@@ -418,19 +445,28 @@ const runLockAls = new AsyncLocalStorage<{ token: string; depth: number }>();
  * first) every 10s so mtime stays fresh while running; the interval stays
  * REF'd for the whole hold and is cleared on release. Release unlinks only
  * when the token still matches, so a stale-broken former holder never deletes
- * the breaker's lock.
+ * the breaker's lock. Outermost release first marks the store closing and
+ * waits (bounded) for activeCount to drain to 0, so a detached branch already
+ * inside a re-entrant section is never left executing unlocked while a rival
+ * enters; nested entries attempted while closing throw instead.
  */
 export async function withWorkflowLock<T>(fn: () => Promise<T>): Promise<T> {
   const held = runLockAls.getStore();
-  if (held && held.depth > 0) {
+  if (held && !held.released) {
+    const entryGeneration = held.generation;
+    if (held.closing || held.generation !== entryGeneration) {
+      throw new Error("workflow lock is closing");
+    }
     // Same async context already holds the run lock: re-enter without touching
-    // the file lock or heartbeat. Depth is a plain counter — nested branches
-    // (Promise.all inside the holder) increment/decrement symmetrically.
+    // the file lock or heartbeat. Counters are clamped at 0 on decrement so a
+    // branch finishing after outermost release began cannot drive them negative.
     held.depth++;
+    held.activeCount++;
     try {
       return await fn();
     } finally {
-      held.depth--;
+      held.depth = Math.max(0, held.depth - 1);
+      held.activeCount = Math.max(0, held.activeCount - 1);
     }
   }
   mkdirSync(PATHS.stateDir, { recursive: true });
@@ -440,11 +476,25 @@ export async function withWorkflowLock<T>(fn: () => Promise<T>): Promise<T> {
   // Byte offset of the timestamp line (ISO strings are fixed-width here).
   const tsOffset = content.indexOf("\n", content.indexOf("\n") + 1) + 1;
   const deadline = Date.now() + WORKFLOW_LOCK_TIMEOUT_MS;
-  const timedOut = (): Error =>
-    new Error(
+  const timedOut = (): Error => {
+    let holder = "holder unknown";
+    try {
+      const lines = readFileSync(lockPath, "utf8").split("\n");
+      const holderPid = Number.parseInt(lines[0]?.trim() ?? "", 10);
+      const heartbeatMs = Date.parse(lines[2]?.trim() ?? "");
+      const parts: string[] = [];
+      if (Number.isInteger(holderPid) && holderPid > 0) parts.push(`holder pid ${holderPid}`);
+      if (Number.isFinite(heartbeatMs)) parts.push(`heartbeat age ${Math.max(0, Math.round((Date.now() - heartbeatMs) / 1000))}s`);
+      if (parts.length > 0) holder = parts.join(", ");
+    } catch {
+      /* lock vanished or unreadable; keep the generic holder description */
+    }
+    return new Error(
       `Timed out after ${WORKFLOW_LOCK_TIMEOUT_MS}ms acquiring workflow run lock at ${lockPath}; ` +
-        "another workflow run may be in progress (start/resume/approve are serialized across processes).",
+        `another workflow run may be in progress (start/resume/approve are serialized across processes; ${holder}). ` +
+        `if the holder is stopped/deadlocked, remove ${lockPath} only after confirming no haqi process is running.`,
     );
+  };
   let fd: number | undefined;
   for (;;) {
     const published = publishLockFile(lockPath, content);
@@ -472,14 +522,29 @@ export async function withWorkflowLock<T>(fn: () => Promise<T>): Promise<T> {
       /* best-effort; a missed beat only delays freshness, never releases the lock */
     }
   }, WORKFLOW_RUNLOCK_HEARTBEAT_MS);
-  const store = { token, depth: 1 };
+  const store: RunLockStore = { token, depth: 1, generation: 0, activeCount: 1, closing: false, released: false };
   try {
     return await runLockAls.run(store, fn);
   } finally {
-    // Zero the depth BEFORE unlinking: a detached branch that inherited this
-    // context must then take the normal acquire path (and wait out the unlink),
-    // never re-enter a lock that is being released.
+    // Close the store to NEW nested entries, drop the outermost execution's
+    // own count, then drain: a detached branch already inside a re-entrant
+    // section decrements activeCount when it finishes, and the file stays
+    // locked until it does (bounded by the drain deadline). Decrements are
+    // clamped, so late-finishing branches cannot drive counters negative.
+    store.closing = true;
+    store.generation++;
     store.depth = 0;
+    store.activeCount = Math.max(0, store.activeCount - 1);
+    try {
+      const drainDeadline = Date.now() + WORKFLOW_RUNLOCK_CLOSE_DRAIN_MS;
+      while (store.activeCount > 0 && Date.now() < drainDeadline) {
+        await sleep(WORKFLOW_RUNLOCK_POLL_MS);
+      }
+    } catch {
+      /* best-effort drain; unlink proceeds below */
+    }
+    store.released = true;
+    store.generation++;
     clearInterval(heartbeat);
     try {
       closeSync(heldFd);
@@ -499,8 +564,22 @@ function readDiskWorkflowIdentity(): { id?: unknown; rev?: unknown } | null {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw err;
   }
-  const parsed = JSON.parse(raw) as unknown;
-  return parsed !== null && typeof parsed === "object" ? (parsed as { id?: unknown; rev?: unknown }) : {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch (err) {
+    throw corruptWorkflow(`invalid JSON (${err instanceof Error ? err.message : String(err)})`);
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw corruptWorkflow("state file is not a workflow record object");
+  }
+  const obj = parsed as { id?: unknown; rev?: unknown };
+  if (typeof obj.id !== "string" || obj.id.length === 0) {
+    // A non-object identity used to fall through to {} and silently bypass
+    // the CAS (different-id saves are accepted), clobbering the file.
+    throw corruptWorkflow("state file record has no valid string id");
+  }
+  return obj;
 }
 
 /**
@@ -514,9 +593,10 @@ function readDiskWorkflowIdentity(): { id?: unknown; rev?: unknown } | null {
  * was loaded at / last saved at). A mismatch means another process saved first —
  * this stale copy throws instead of silently regressing the file (lost update).
  * Sequential saves of one record object stay consistent because saveWorkflow
- * increments record.rev in place, matching disk at the next save. When the disk
- * file is absent or carries a DIFFERENT id (new workflow after an archive), any
- * record.rev is accepted (createRecord's revFloor seeds above an archived rev).
+ * assigns the incremented record.rev only AFTER the write+rename succeeds, so a
+ * failed persist never poisons the in-memory copy (it still matches disk).
+ * When the disk file is absent or carries a DIFFERENT id (new workflow after
+ * an archive), record.rev is accepted as-is.
  * Residual: CAS compares rev only — an external/manual edit that keeps the same
  * rev is not detected; whole-operation atomicity across awaits still comes from
  * withWorkflowLock above this layer (WorkflowController does).
@@ -531,16 +611,20 @@ export function saveWorkflow(record: WorkflowRecord): void {
     if (disk !== null && disk.id === record.id && diskRev !== recordRev) {
       throw new Error(`stale workflow save: disk rev ${diskRev} != record rev ${recordRev} (id ${record.id}); reload before saving`);
     }
-    record.rev = recordRev + 1;
+    const nextRev = recordRev + 1;
     // Unique temp name per write so concurrent writers cannot clobber each other's temp file mid-write.
     const tmp = join(PATHS.stateDir, `.workflow.${process.pid}.${randomUUID()}.tmp.json`);
     try {
-      writeFileSync(tmp, JSON.stringify(record, null, 2) + "\n");
+      writeFileSync(tmp, JSON.stringify({ ...record, rev: nextRev }, null, 2) + "\n");
       renameSync(tmp, PATHS.workflowState);
     } catch (err) {
       rmSync(tmp, { force: true });
       throw err;
     }
+    // Assign only after the rename succeeded: record.rev must keep matching
+    // disk, otherwise a failed write would poison this copy and every later
+    // save of it would throw a misleading stale-rev CAS error.
+    record.rev = nextRev;
   } finally {
     releaseWorkflowLock(lock);
   }

@@ -1,6 +1,6 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { browserWarranted } from "./browser.js";
 import { PATHS } from "./paths.js";
@@ -8,7 +8,9 @@ import type { WorkflowRecord } from "./workflow-state.js";
 
 function gitRaw(cwd: string, args: string[]): Promise<{ ok: boolean; out: string; errOut: string }> {
   return new Promise((resolve) =>
-    execFile("git", ["-C", cwd, ...args], { timeout: 60_000, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) =>
+    // 64MB ceiling: `ls-files -z` on large repos legitimately exceeds 1MB, and
+    // an overflow there would corrupt treeSignature's enumeration (null).
+    execFile("git", ["-C", cwd, ...args], { timeout: 60_000, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) =>
       resolve({ ok: !err, out: stdout ?? "", errOut: stderr ?? "" }),
     ),
   );
@@ -18,21 +20,49 @@ function git(cwd: string, args: string[]): Promise<{ ok: boolean; out: string }>
   return gitRaw(cwd, args).then(({ ok, out, errOut }) => ({ ok, out: `${out}${errOut}`.trim() }));
 }
 
-/** Buffer variant (binary-safe) for `git diff --binary` hashing. */
-function gitRawBuffer(cwd: string, args: string[]): Promise<{ ok: boolean; out: Buffer; errOut: string }> {
-  return new Promise((resolve) =>
-    execFile(
-      "git",
-      ["-C", cwd, ...args],
-      { timeout: 60_000, maxBuffer: 32 * 1024 * 1024, encoding: "buffer" },
-      (err, stdout, stderr) =>
-        resolve({
-          ok: !err,
-          out: Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout ?? ""),
-          errOut: Buffer.isBuffer(stderr) ? stderr.toString("utf8") : (stderr ?? ""),
-        }),
-    ),
-  );
+/**
+ * Stream `git diff HEAD --binary` stdout into `hash` incrementally — the diff
+ * can be arbitrarily large (big binaries) and must never be buffered whole in
+ * memory (the previous buffered capture failed closed past a 32MB maxBuffer,
+ * false-blocking legitimate large diffs). Resolves false on spawn error,
+ * timeout, or nonzero exit; partial bytes already hashed are then discarded
+ * by the caller (null signature). Resolves `{ ok, bytes }` (bytes hashed).
+ */
+function hashGitDiffHead(
+  hash: ReturnType<typeof createHash>,
+  cwd: string,
+): Promise<{ ok: boolean; bytes: number }> {
+  return new Promise((resolve) => {
+    let bytes = 0;
+    let settled = false;
+    const done = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok, bytes });
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn("git", ["-C", cwd, "diff", "HEAD", "--binary"], { stdio: ["ignore", "pipe", "pipe"] });
+    } catch {
+      return resolve({ ok: false, bytes });
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* already gone */
+      }
+      done(false);
+    }, 60_000);
+    child.stderr?.on("data", () => undefined); // drain so git cannot block on a full pipe
+    child.stdout?.on("data", (chunk: Buffer) => {
+      bytes += chunk.length;
+      hash.update(chunk);
+    });
+    child.on("error", () => done(false));
+    child.on("close", (code) => done(code === 0));
+  });
 }
 
 /**
@@ -138,8 +168,29 @@ function prLockIsStale(lockPath: string): boolean | null {
  * right after the winner releases it from issuing a duplicate
  * `gh pr create` for the same pin.
  */
+const DONE_MARKER_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Delete `.done` markers older than 7 days (mtime) so logs/ does not grow per-branch forever. Best-effort, bounded. */
+function sweepExpiredDoneMarkers(): void {
+  try {
+    const cutoff = Date.now() - DONE_MARKER_MAX_AGE_MS;
+    for (const name of readdirSync(PATHS.logsDir)) {
+      if (!name.endsWith(".done")) continue;
+      try {
+        const p = join(PATHS.logsDir, name);
+        if (statSync(p).mtimeMs < cutoff) rmSync(p, { force: true });
+      } catch {
+        /* ignore per-file errors */
+      }
+    }
+  } catch {
+    /* logs dir unreadable/absent: nothing to sweep */
+  }
+}
+
 async function acquirePrLock(branch: string): Promise<PrLock> {
   mkdirSync(PATHS.logsDir, { recursive: true });
+  sweepExpiredDoneMarkers();
   const { lockPath } = prLockPaths(branch);
   const token = randomUUID();
   const content = `${process.pid}\n${token}\n${new Date().toISOString()}\n`;
@@ -289,33 +340,37 @@ function parsePorcelainZ(out: string): string[] {
   return files;
 }
 
-const TREE_HASH_CAP_BYTES = 16 * 1024 * 1024;
+/** Sanity ceiling on total untracked bytes content-hashed per signature. */
+const TREE_HASH_BUDGET_BYTES = 512 * 1024 * 1024;
 
-/** Hash up to `maxBytes` of a file into `hash` (bounded reads); returns bytes hashed. */
-function hashFilePrefix(hash: ReturnType<typeof createHash>, absPath: string, maxBytes: number): number {
-  const fd = openSync(absPath, "r");
-  try {
-    let remaining = maxBytes;
-    const buf = Buffer.alloc(64 * 1024);
-    while (remaining > 0) {
-      const n = readSync(fd, buf, 0, Math.min(buf.length, remaining), null);
-      if (n <= 0) break;
-      hash.update(buf.subarray(0, n));
-      remaining -= n;
-    }
-    return maxBytes - remaining;
-  } finally {
-    closeSync(fd);
+/**
+ * Stream a file's contents into `hash` via an already-open fd (memory bounded
+ * by chunk size); returns bytes hashed. Caller opened with O_NONBLOCK and
+ * fstat-verified a regular file, so FIFOs/devices can never block here, and
+ * the in-loop cap stops reading once `cap` bytes were hashed even if the
+ * file grows after the stat (TOCTOU-safe budget).
+ */
+function hashFileFdSync(hash: ReturnType<typeof createHash>, fd: number, cap: number): number {
+  const buf = Buffer.alloc(64 * 1024);
+  let hashed = 0;
+  while (hashed < cap) {
+    const n = readSync(fd, buf, 0, Math.min(buf.length, cap - hashed), null);
+    if (n <= 0) break;
+    hash.update(buf.subarray(0, n));
+    hashed += n;
   }
+  return hashed;
 }
 
 /**
  * Content-aware working-tree signature (the verification binding):
- * sha256 over `git diff HEAD --binary` (tracked staged+unstaged content —
- * staging-invariant, unlike porcelain XY codes) plus, for each untracked
- * file (`git ls-files --others --exclude-standard -z`, sorted), its path and
- * content hash. Total untracked bytes hashed is capped at 16MB; beyond the
- * cap only path+size are included. A clean tree hashes to sha256("").
+ * sha256 over `git diff HEAD --binary` (tracked staged+unstaged content,
+ * streamed into the hash — never buffered whole; staging-invariant, unlike
+ * porcelain XY codes) plus, for each untracked file (`git ls-files --others
+ * --exclude-standard -z`, sorted), its path and full streamed content hash.
+ * Sanity ceiling: once 512MB of untracked content has been hashed, files
+ * beyond the budget contribute path+size+mtime instead of content.
+ * A clean tree hashes to sha256("").
  * Returns null when the tree cannot be enumerated (not a repo, diff failure
  * with a resolvable HEAD, ls-files failure) — callers treat null as mismatch.
  *
@@ -327,12 +382,9 @@ export async function treeSignature(cwd: string): Promise<string | null> {
   const headRes = await gitRaw(cwd, ["rev-parse", "--verify", "--quiet", "HEAD"]);
   const headOk = headRes.ok && headRes.out.trim().length > 0;
   if (headOk) {
-    const diff = await gitRawBuffer(cwd, ["diff", "HEAD", "--binary"]);
+    const diff = await hashGitDiffHead(hash, cwd);
     if (!diff.ok) return null;
-    if (diff.out.length > 0) {
-      hash.update(diff.out);
-      hash.update("\0");
-    }
+    if (diff.bytes > 0) hash.update("\0");
   }
   const untrackedRes = await gitRaw(cwd, ["ls-files", "--others", "--exclude-standard", "-z", "--full-name"]);
   if (!untrackedRes.ok) return null;
@@ -341,14 +393,17 @@ export async function treeSignature(cwd: string): Promise<string | null> {
   // Resolve repo-root-relative paths (`--full-name`) against the toplevel.
   const topRes = await gitRaw(cwd, ["rev-parse", "--show-toplevel"]);
   const root = topRes.ok && topRes.out.trim() ? topRes.out.trim() : cwd;
-  let budget = TREE_HASH_CAP_BYTES;
+  let budget = TREE_HASH_BUDGET_BYTES;
   for (const relPath of untracked) {
     hash.update(relPath);
     hash.update("\0");
     const absPath = join(root, relPath);
     let size = -1;
+    let mtimeMs = -1;
     try {
-      size = statSync(absPath).size;
+      const st = statSync(absPath);
+      size = st.size;
+      mtimeMs = st.mtimeMs;
     } catch {
       size = -1;
     }
@@ -356,17 +411,35 @@ export async function treeSignature(cwd: string): Promise<string | null> {
       hash.update("unreadable\0");
       continue;
     }
-    if (budget <= 0) {
-      hash.update(`size:${size}\0`);
+    if (budget <= 0 || size > budget) {
+      hash.update(`size:${size}:mtime:${mtimeMs}\0`);
       continue;
     }
+    // Open by handle (O_NONBLOCK so a FIFO/device can never block the open),
+    // fstat-verify a regular file, then stream from the fd with an in-loop
+    // byte cap — a path-based createReadStream would hang forever on an
+    // untracked symlink-to-FIFO and could overrun the budget on growth.
+    let fd: number | undefined;
     try {
-      const hashed = hashFilePrefix(hash, absPath, Math.min(size, budget));
+      fd = openSync(absPath, constants.O_RDONLY | constants.O_NONBLOCK);
+      const fst = fstatSync(fd);
+      if (!fst.isFile()) {
+        hash.update(`nonregular:${fst.size}:${fst.mtimeMs}\0`);
+        continue;
+      }
+      const hashed = hashFileFdSync(hash, fd, budget);
       budget -= hashed;
-      if (size > hashed) hash.update(`truncated:size:${size}\0`);
-      else hash.update("\0");
+      hash.update(hashed < fst.size ? `\0truncated:${fst.size}:${fst.mtimeMs}\0` : "\0");
     } catch {
-      hash.update(`unreadable:size:${size}\0`);
+      hash.update(`unreadable:size:${size}:mtime:${mtimeMs}\0`);
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          /* best effort */
+        }
+      }
     }
   }
   return hash.digest("hex");
@@ -433,11 +506,14 @@ export async function previewPr(record: WorkflowRecord): Promise<PrPreview> {
   const dirty = statusRes.ok && statusFiles.length > 0;
   if (dirty) blockers.push("uncommitted changes present (dirty working tree)");
 
-  // skip-worktree / assume-unchanged entries: `git ls-files -v` marks
-  // assume-unchanged with a lowercase tag (`h`, or `s` when combined with
-  // skip-worktree) and pure skip-worktree with uppercase `S`. Their content
+  // skip-worktree / assume-unchanged entries: `git ls-files -v` empirically
+  // tags assume-unchanged `h` (including skip-worktree+assume-unchanged
+  // combined, git 2.44) and pure skip-worktree uppercase `S`; the [a-zS]
+  // regex below catches every lowercase variant plus `S`. Their content
   // changes are invisible to diff/status — neither the preview diff nor
   // treeSignature() can cover them, so fail outright rather than attest.
+  // (Intent-to-add files tag `H` here but are covered: `git diff HEAD`
+  // emits their full content.)
   if (isRepo) {
     const lvRes = await gitRaw(cwd, ["ls-files", "-v", "-z"]);
     if (lvRes.ok) {

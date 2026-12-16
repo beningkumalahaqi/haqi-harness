@@ -234,10 +234,11 @@ export const agentBrowserVerifier: BrowserVerifier = {
         return { status: "failed", reason: `blank snapshot: browser returned an empty snapshot for ${url}.` };
       }
       // A non-empty snapshot of a browser/dev-server error page is not
-      // evidence the app rendered. Reject known error-page signatures
-      // (Chrome unreachable/ERR_* pages, HTTP 404/Not Found bodies).
+      // evidence the app rendered. Reject known browser-unreachable
+      // signatures only — bare "404"/"not found" text is legitimate page
+      // content (e.g. a post explaining HTTP 404) and must not fail.
       const ERROR_SNAPSHOT_RE =
-        /(can'?t be reached|can not be reached|this site can’t be reached|\bERR_[A-Z][A-Z_]*\b|\b404\b|not found)/i;
+        /(can(?:'|’)?t be reached|cannot be reached|ERR_CONNECTION|ERR_NAME_NOT_RESOLVED|ERR_INTERNET_DISCONNECTED)/i;
       if (ERROR_SNAPSHOT_RE.test(snap.out)) {
         return { status: "failed", reason: `error-page snapshot: browser returned an error page for ${url}, not app content.` };
       }

@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
@@ -25,6 +25,12 @@ export interface PiRuntimeOptions {
   model?: string;
   /** HAQI_THINKING value; validated against the allowed set, invalid values fall back to the agent default. */
   thinking?: string;
+  /**
+   * Test seam: caller-provided ModelRuntime (e.g. with a faux/test provider
+   * registered). When set, run() skips ModelRuntime.create AND all runtime
+   * API-key injection; the caller owns auth/provider wiring for this runtime.
+   */
+  modelRuntime?: ModelRuntime;
 }
 
 /**
@@ -287,8 +293,11 @@ function stageVerb(tokens: string[]): string | undefined {
  * Returns the matched operation text, or null. Bounded to MAX_PUBLISH_SCAN_TOKENS.
  */
 function forbiddenPublishMatch(tokens: string[]): string | null {
+  // Over-cap commands are fail-closed denied by the caller sentinel: scanning
+  // only a prefix would let `npm --loglevel=error`×2100 + `publish` slip past.
+  if (tokens.length > MAX_PUBLISH_SCAN_TOKENS) return "__TOKEN_CAP__";
   const cleaned: string[] = [];
-  const limit = Math.min(tokens.length, MAX_PUBLISH_SCAN_TOKENS);
+  const limit = tokens.length;
   let i = 0;
   while (i < limit) {
     const t = tokens[i]!;
@@ -437,15 +446,20 @@ function expandVars(text: string, env: Map<string, string>, depth = 0): string {
   return expanded.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_m, name: string) => env.get(name) ?? "");
 }
 
-/** Apply leading `VAR=value` assignments (and `export VAR=value`) of a segment to the simulated env for later segments. */
+/**
+ * Apply leading `VAR=value` assignments (and export/declare/local/readonly/
+ * typeset VAR=value) of a segment to the simulated env for later segments.
+ * Values are expanded against the env AS UPDATED SO FAR (left-to-right), so
+ * `A=$HOME/.pi-agent B=$A/models.json` simulates B inside the agent dir.
+ */
 function applySegmentAssignments(segment: string, env: Map<string, string>): void {
   const toks = segment.trim().split(/\s+/).filter(Boolean);
   let i = 0;
-  if (toks[0] === "export") i = 1;
+  if (toks[0] !== undefined && /^(export|declare|local|readonly|typeset)$/.test(toks[0])) i = 1;
   for (; i < toks.length; i++) {
     const m = toks[i]!.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
     if (!m) break;
-    env.set(m[1]!, m[2]!);
+    env.set(m[1]!, expandVars(m[2]!, env));
   }
 }
 
@@ -470,40 +484,116 @@ function expandBraces(token: string): string[] {
   return out.slice(0, 64);
 }
 
-function globSegmentRegExp(seg: string): RegExp {
-  let src = "^";
+type GlobTok =
+  | { t: "star" }
+  | { t: "any" }
+  | { t: "char"; c: string }
+  | { t: "class"; test: (ch: string) => boolean };
+
+/** Parse a glob segment into tokens. Invalid classes ([z-a], unterminated) degrade to a literal '[' — never throws. */
+function parseGlobSegment(seg: string): GlobTok[] {
+  const toks: GlobTok[] = [];
   for (let i = 0; i < seg.length; i++) {
     const c = seg[i]!;
-    if (c === "*") src += "[^/]*";
-    else if (c === "?") src += "[^/]";
+    if (c === "*") toks.push({ t: "star" });
+    else if (c === "?") toks.push({ t: "any" });
     else if (c === "[") {
       const close = seg.indexOf("]", i + 1);
-      if (close === -1) src += "\\[";
-      else {
-        let inner = seg.slice(i + 1, close);
-        if (inner.startsWith("!")) inner = "^" + inner.slice(1);
-        src += "[" + inner.replace(/\\/g, "\\\\") + "]";
-        i = close;
+      if (close === -1 || close === i + 1) {
+        toks.push({ t: "char", c: "[" });
+        continue;
       }
+      let j = i + 1;
+      let neg = false;
+      if (seg[j] === "!") {
+        neg = true;
+        j++;
+      }
+      const ranges: Array<[string, string]> = [];
+      const singles = new Set<string>();
+      let valid = true;
+      let started = false;
+      while (j < close) {
+        started = true;
+        const lo = seg[j]!;
+        if (seg[j + 1] === "-" && j + 2 < close) {
+          const hi = seg[j + 2]!;
+          if (lo > hi) {
+            valid = false;
+            break;
+          }
+          ranges.push([lo, hi]);
+          j += 3;
+        } else {
+          singles.add(lo);
+          j++;
+        }
+      }
+      if (!valid || !started) {
+        toks.push({ t: "char", c: "[" });
+        continue;
+      }
+      toks.push({
+        t: "class",
+        test: (ch: string) => {
+          let m = singles.has(ch) || ranges.some(([lo, hi]) => ch >= lo && ch <= hi);
+          return neg ? !m : m;
+        },
+      });
+      i = close;
     } else {
-      src += c.replace(/[.+^${}()|\\]/g, "\\$&");
+      toks.push({ t: "char", c });
     }
   }
-  return new RegExp(src + "$");
+  return toks;
 }
 
+/**
+ * Wildcard match by iterative star-backtracking (the classic two-pointer
+ * algorithm) instead of a generated RegExp: many-star patterns such as
+ * `*****...b` against long names are linear here, whereas the RegExp form
+ * backtracks catastrophically (agent-controlled DoS inside the guard).
+ */
 function globSegmentMatches(seg: string, name: string): boolean {
   // Bash pathname rule: a leading dot must be matched explicitly.
   if (name.startsWith(".") && !seg.startsWith(".")) return false;
-  return globSegmentRegExp(seg).test(name);
+  const toks = parseGlobSegment(seg);
+  const s = Array.from(name);
+  let ti = 0;
+  let si = 0;
+  let starTok = -1;
+  let starMatch = 0;
+  const tokMatches = (tok: GlobTok, ch: string): boolean =>
+    tok.t === "any" ? true : tok.t === "char" ? tok.c === ch : tok.t === "class" ? tok.test(ch) : false;
+  while (si < s.length) {
+    const tok = toks[ti];
+    if (tok && tok.t !== "star" && tokMatches(tok, s[si]!)) {
+      ti++;
+      si++;
+    } else if (tok && tok.t === "star") {
+      starTok = ti;
+      starMatch = si;
+      ti++;
+    } else if (starTok !== -1) {
+      ti = starTok + 1;
+      starMatch++;
+      si = starMatch;
+    } else {
+      return false;
+    }
+  }
+  while (ti < toks.length && toks[ti]!.t === "star") ti++;
+  return ti === toks.length;
 }
 
 /**
  * Expand an absolute glob pattern against the filesystem, segment-wise.
  * Bounded: max 4 glob levels, max 5000 entries examined. Returned paths are
  * lexical joins (symlink components intact) for canonical checking by caller.
+ * Returns null when expansion was truncated (depth/entry caps hit): partial
+ * results must NEVER be treated as exhaustive by the caller (fail-closed).
  */
-function expandGlobMatches(patternAbs: string): string[] {
+function expandGlobMatches(patternAbs: string): string[] | null {
   const segments = patternAbs.split(sep).filter((s) => s !== "");
   let currents: string[] = [sep];
   let examined = 0;
@@ -512,7 +602,7 @@ function expandGlobMatches(patternAbs: string): string[] {
     const isGlob = /[*?[]/.test(seg);
     if (isGlob) {
       globDepth++;
-      if (globDepth > 4) break;
+      if (globDepth > 4) return null;
     }
     const next: string[] = [];
     for (const cur of currents) {
@@ -528,7 +618,7 @@ function expandGlobMatches(patternAbs: string): string[] {
       }
       for (const entry of entries) {
         examined++;
-        if (examined > 5000) return next;
+        if (examined > 5000) return null;
         if (globSegmentMatches(seg, entry)) next.push(join(cur, entry));
       }
     }
@@ -612,6 +702,9 @@ function bashCommandDenial(command: string, cwd: string): string | null {
         ? expandVars(quoteJoinText(stripQuotedSpans(rawSegment)), envBefore)
         : segment;
     const forbidden = forbiddenPublishMatch(tokenizeSegment(publishSegment));
+    if (forbidden === "__TOKEN_CAP__") {
+      return "Access denied: bash command exceeds the publish-scan token bound and cannot be verified.";
+    }
     if (forbidden) {
       return `Access denied: bash command matches a never-allowed operation ("${forbidden}"). This harness never pushes, publishes, or creates PRs/releases — stop after reporting for manual review.`;
     }
@@ -671,7 +764,11 @@ function bashCommandDenial(command: string, cwd: string): string | null {
         }
         // Filesystem glob expansion: every matched path gets the same checks.
         if (/[*?[]/.test(variant)) {
-          for (const match of expandGlobMatches(resolved)) {
+          const globMatches = expandGlobMatches(resolved);
+          if (globMatches === null) {
+            return `Access denied: bash command references "${variant}", whose glob expansion exceeds scan bounds (depth/entry caps) and cannot be verified.`;
+          }
+          for (const match of globMatches) {
             const mCanon = canonicalPath(match);
             if (isInside(mCanon, agentCanon)) return secretToken(variant);
             if (basename(mCanon).toLowerCase() === ".env.example") continue;
@@ -825,7 +922,83 @@ function guardWrite(targetCwd: string) {
   });
 }
 
-function guardBash(targetCwd: string) {
+const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
+
+/** Darwin seatbelt wrap for bash: on by default, HAQI_SANDBOX=0 disables. */
+function sandboxEnabled(): boolean {
+  return process.platform === "darwin" && process.env.HAQI_SANDBOX !== "0" && existsSync(SANDBOX_EXEC);
+}
+
+function sbplString(p: string): string {
+  return (
+    '"' +
+    p
+      .replace(/\\/g, "\\\\")
+      .replace(/"/g, '\\"')
+      .replace(/\n/g, "\\n")
+      .replace(/\r/g, "\\r")
+      .replace(/\t/g, "\\t") +
+    '"'
+  );
+}
+
+/**
+ * Seatbelt profile for guarded bash: reads allowed except the isolated agent
+ * dir, ~/.pi-agent, and any *.env file (anchored, so .env.example stays
+ * readable); writes denied everywhere except the target cwd, /dev/null, and
+ * tmp dirs. Paths are canonicalized first (macOS /var -> /private/var symlink
+ * would otherwise miss subpath matches). Path-based only: a hardlink to a
+ * secret under an innocent name still reads, hence the inode guard above.
+ */
+function sandboxProfileContent(targetCwd: string): string {
+  const target = canonicalPath(resolve(targetCwd));
+  const agentDir = canonicalPath(PATHS.agentDir);
+  const homePiAgent = canonicalPath(join(homedir(), ".pi-agent"));
+  return [
+    "(version 1)",
+    "(allow default)",
+    "(deny file-write*)",
+    // Note: no $TMPDIR allowance. macOS TMPDIR (/var/folders/.../T) is the
+    // parent of typical temp targets, so allowing it would re-open writes to
+    // everything beside the target. /private/tmp only, per spec profile.
+    `  (allow file-write* (subpath ${sbplString(target)}) (literal "/dev/null") (subpath "/private/tmp"))`,
+    // Verified empirically (agentDir nested inside target): for matching paths
+    // the LAST seatbelt rule wins, so this deny after the target allow still
+    // blocks writes into the agent dir.
+    `  (deny file-write* (subpath ${sbplString(agentDir)}))`,
+    `  (deny file-read* (subpath ${sbplString(agentDir)}) (subpath ${sbplString(homePiAgent)}) (regex #"/\\.env$"))`,
+    "",
+  ].join("\n");
+}
+
+function writeSandboxProfileFile(profilePath: string, targetCwd: string): string {
+  mkdirSync(dirname(profilePath), { recursive: true, mode: 0o700 });
+  writeFileSync(profilePath, sandboxProfileContent(targetCwd), { mode: 0o600 });
+  return profilePath;
+}
+
+let autoSandboxSeq = 0;
+function autoSandboxProfilePath(): string {
+  autoSandboxSeq += 1;
+  return join(PATHS.agentDir, `sandbox-${process.pid}-${autoSandboxSeq}.sbpl`);
+}
+
+function shellQuoteSingle(s: string): string {
+  return "'" + s.replace(/'/g, "'\\''") + "'";
+}
+
+function guardBash(targetCwd: string, sandboxProfilePath?: string) {
+  // Per-run profile (from runIsolated) wins; direct tool use generates its own.
+  // Generation failure falls back to unsandboxed (scanner + env scrub still
+  // apply): an invalid profile would fail every bash call, so never fatal here.
+  let profilePath = sandboxProfilePath;
+  if (profilePath === undefined && sandboxEnabled()) {
+    try {
+      profilePath = writeSandboxProfileFile(autoSandboxProfilePath(), targetCwd);
+    } catch {
+      profilePath = undefined;
+    }
+  }
   const base = createBashToolDefinition(targetCwd, {
     // Pin cwd/env regardless of session ctx: bash always runs in the
     // target project. Child env is an ALLOWLIST only — provider keys
@@ -844,7 +1017,14 @@ function guardBash(targetCwd: string) {
         if (v !== undefined && k !== "PI_CODING_AGENT_DIR" && (allowed.has(k) || k.startsWith("PI_"))) env[k] = v;
       }
       delete env.PI_CODING_AGENT_DIR;
-      return { ...spawnCtx, cwd: targetCwd, env };
+      // The SDK spawns `<shell> -c <command>` (argv transport), so spawnHook
+      // receives the raw agent command string. Wrap it whole as the -c payload
+      // of an inner bash under sandbox-exec: the outer shell parses one
+      // command, and seatbelt confines the inner shell and all its children.
+      const command = profilePath
+        ? `${SANDBOX_EXEC} -f ${shellQuoteSingle(profilePath)} /bin/bash -c ${shellQuoteSingle(spawnCtx.command)}`
+        : spawnCtx.command;
+      return { ...spawnCtx, command, cwd: targetCwd, env };
     },
   });
   return defineTool({
@@ -861,9 +1041,11 @@ function guardBash(targetCwd: string) {
 /**
  * Guarded tool definitions (same names as the builtins).
  * `contain` adds target-cwd containment to read/grep/find/ls; edit/write
- * are always contained; bash is denylist-scanned (see bashCommandDenial).
+ * are always contained; bash is denylist-scanned (see bashCommandDenial) and,
+ * on darwin, additionally wrapped in sandbox-exec when a profile path is
+ * supplied (runIsolated) or generated automatically (direct tool use).
  */
-export function createGuardedToolDefinitions(targetCwd: string, contain: boolean) {
+export function createGuardedToolDefinitions(targetCwd: string, contain: boolean, sandboxProfilePath?: string) {
   return [
     guardRead(targetCwd, contain),
     guardGrep(targetCwd, contain),
@@ -871,7 +1053,7 @@ export function createGuardedToolDefinitions(targetCwd: string, contain: boolean
     guardLs(targetCwd, contain),
     guardEdit(targetCwd),
     guardWrite(targetCwd),
-    guardBash(targetCwd),
+    guardBash(targetCwd, sandboxProfilePath),
   ];
 }
 
@@ -926,13 +1108,42 @@ export class PiSdkRunner implements SpecialistRunner {
   }
 
   private async runIsolated(req: SpecialistRunRequest) {
+    // Darwin: per-run seatbelt profile for guarded bash, written into the
+    // isolated agent dir (0600) and removed when the run ends. Generation
+    // failure falls back to unsandboxed bash (scanner + env scrub still apply).
+    let sandboxProfilePath: string | undefined;
+    if (sandboxEnabled()) {
+      try {
+        const wf = String(req.workflowId ?? "").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64) || String(process.pid);
+        sandboxProfilePath = writeSandboxProfileFile(join(PATHS.agentDir, `sandbox-${wf}.sbpl`), req.targetCwd);
+      } catch {
+        sandboxProfilePath = undefined;
+      }
+    }
+    try {
+      return await this.runIsolatedInner(req, sandboxProfilePath);
+    } finally {
+      if (sandboxProfilePath !== undefined) {
+        try {
+          rmSync(sandboxProfilePath, { force: true });
+        } catch {
+          // best effort; a stale profile in agentDir is inert
+        }
+      }
+    }
+  }
+
+  private async runIsolatedInner(req: SpecialistRunRequest, sandboxProfilePath?: string) {
     const agentDef = getAgent(req.agentId);
     mkdirSync(join(PATHS.sessionsDir, req.agentId), { recursive: true });
 
-    const modelRuntime = await ModelRuntime.create({
-      authPath: PATHS.authPath,
-      modelsPath: PATHS.modelsPath,
-    });
+    const injectedRuntime = this.opts.modelRuntime;
+    const modelRuntime =
+      injectedRuntime ??
+      (await ModelRuntime.create({
+        authPath: PATHS.authPath,
+        modelsPath: PATHS.modelsPath,
+      }));
 
     let model: Awaited<ReturnType<ModelRuntime["getAvailable"]>>[number] | undefined;
     if (this.opts.model) {
@@ -957,7 +1168,7 @@ export class PiSdkRunner implements SpecialistRunner {
       // HAQI_API_KEY is applied only here, where the provider was explicitly
       // requested (--model / HAQI_MODEL). openai-codex never gets a runtime
       // API key: it uses OAuth from the local authPath.
-      if (provider !== "openai-codex") {
+      if (injectedRuntime === undefined && provider !== "openai-codex") {
         const envName = ENV_KEY_BY_PROVIDER[provider];
         const key = (envName && process.env[envName]) || process.env.HAQI_API_KEY;
         if (key) await modelRuntime.setRuntimeApiKey(provider, key);
@@ -967,9 +1178,11 @@ export class PiSdkRunner implements SpecialistRunner {
       // first-available provider. Only provider-specific env keys are set
       // (before availability resolution); the SDK additionally resolves
       // provider env vars itself.
-      for (const [provider, envName] of Object.entries(ENV_KEY_BY_PROVIDER)) {
-        const key = process.env[envName];
-        if (key) await modelRuntime.setRuntimeApiKey(provider, key);
+      if (injectedRuntime === undefined) {
+        for (const [provider, envName] of Object.entries(ENV_KEY_BY_PROVIDER)) {
+          const key = process.env[envName];
+          if (key) await modelRuntime.setRuntimeApiKey(provider, key);
+        }
       }
       const available = await modelRuntime.getAvailable();
       model = available[0];
@@ -1003,7 +1216,7 @@ export class PiSdkRunner implements SpecialistRunner {
       tools: readOnly ? ["read", "grep", "find", "ls"] : ["read", "bash", "edit", "write", "grep", "find", "ls"],
       // Guarded tools shadow the builtins under the same names: read-only
       // phases are contained to targetCwd; secret paths are always denied.
-      customTools: createGuardedToolDefinitions(req.targetCwd, readOnly),
+      customTools: createGuardedToolDefinitions(req.targetCwd, readOnly, sandboxProfilePath),
     });
 
     const prompt = buildPrompt(req);
@@ -1014,6 +1227,7 @@ export class PiSdkRunner implements SpecialistRunner {
         let timedOut = false;
         let promptSettled = false;
         let promptSettledPromise: Promise<void> | undefined;
+        const timeoutMessage = `Session prompt timed out after ${timeoutMs}ms (HAQI_PROMPT_TIMEOUT_MS) and was aborted. Set HAQI_PROMPT_TIMEOUT_MS=0 to disable the timeout.`;
         try {
           const promptPromise = session.prompt(prompt);
           // If the timeout wins, the prompt may reject later; attach a
@@ -1051,15 +1265,19 @@ export class PiSdkRunner implements SpecialistRunner {
                   } catch {
                     // best effort; the timeout error below is authoritative
                   }
-                  reject(
-                    new Error(
-                      `Session prompt timed out after ${timeoutMs}ms (HAQI_PROMPT_TIMEOUT_MS) and was aborted. Set HAQI_PROMPT_TIMEOUT_MS=0 to disable the timeout.`,
-                    ),
-                  );
+                  reject(new Error(timeoutMessage));
                 })();
               }, timeoutMs);
             }),
           ]);
+          // Abort can settle the prompt (aborted assistant message, resolved)
+          // BEFORE the timeout IIFE above gets to reject(): Promise.race then
+          // adopts the prompt's resolution and the timeout would be silently
+          // dropped, returning "" as a successful run. timedOut wins here; the
+          // catch below still applies the settlement grace when needed.
+          if (timedOut) {
+            throw new Error(timeoutMessage);
+          }
         } catch (err) {
           if (timedOut && promptSettledPromise) {
             // The race rejected after the 10s abort grace; wait up to 5s

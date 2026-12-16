@@ -1,6 +1,6 @@
-import { execFile } from "node:child_process";
-import { dirname, join, resolve } from "node:path";
-import { existsSync as fsExists, readFileSync as fsRead, realpathSync as fsRealpath } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { dirname, join, resolve, sep } from "node:path";
+import { closeSync as fsClose, existsSync as fsExists, openSync as fsOpen, readFileSync as fsRead, readSync as fsReadSync, realpathSync as fsRealpath } from "node:fs";
 import type { CheckResult } from "./workflow-state.js";
 
 /** Whitelist of npm scripts the harness will auto-run. Playwright/E2E are never auto-run unless explicitly allowed. */
@@ -9,8 +9,15 @@ const BLOCKED_RE = /(puppeteer|selenium|webdriverio|wdio|detox|maestro|protracto
 const MAX_TRANSITIVE_DEPTH = 50;
 const MAX_EXPANSIONS = 10_000;
 const SCRIPT_TIMEOUT_MS = 300_000;
+/** Overall budget for one runVerification() call (all scripts). Override: opts.timeoutMs ?? $HAQI_VERIFY_TIMEOUT_MS. */
+const DEFAULT_OVERALL_TIMEOUT_MS = 900_000;
+/** Grace after SIGTERM to a child process group before SIGKILL. */
+const KILL_GRACE_MS = 2_000;
 const MAX_DETAIL_CHARS = 3000;
 const RUN_MAX_BUFFER = 16 * 1024 * 1024;
+/** Interpreter file-operand scanning bounds (fix: node/bun/sh/python <file> indirection). */
+const MAX_SCANNED_FILE_BYTES = 256 * 1024;
+const MAX_FILE_SCAN_DEPTH = 2;
 
 export type VerificationStatus = "passed" | "failed" | "not_verified";
 
@@ -170,6 +177,25 @@ const YARN_BUILTINS = new Set([
   "publish", "pack", "link", "unlink", "import", "info", "why", "version", "node",
   "workspace", "workspaces", "global", "cache", "check", "clean", "dedupe", "plugin",
 ]);
+/** pnpm/bun builtins: a bare token matching one of these is a builtin subcommand, not an implicit script run. `run`/`test`/`start`/`stop`/`restart` are handled before this set is consulted. */
+const PNPM_BUILTINS = new Set([
+  "install", "add", "remove", "update", "upgrade", "exec", "dlx", "create", "init", "publish",
+  "pack", "import", "link", "unlink", "prune", "fetch", "rebuild", "store", "root", "bin",
+  "env", "config", "outdated", "audit", "licenses", "doctor", "dedupe", "patch", "patch-commit",
+  "patch-remove", "ignored-builds", "approve-builds", "deploy", "server", "recursive", "multi",
+  "help", "version", "workspace", "workspaces", "filter", "global", "cat-file", "cat-index",
+  "setup-prune-store", "store-prune", "self-update",
+]);
+const BUN_BUILTINS = new Set([
+  "install", "add", "remove", "update", "upgrade", "exec", "x", "dlx", "create", "init",
+  "publish", "pack", "link", "unlink", "build", "serve", "fig", "cache", "pm", "outdated",
+  "audit", "info", "why", "help", "version", "workspace", "workspaces", "global", "repl",
+  "eval",
+]);
+/** Tokens that look like files (path separators or source extensions) are interpreter operands / file executions, never bare script names. */
+function isFileLikeToken(token: string): boolean {
+  return token.includes("/") || token.includes("\\") || /\.(?:js|mjs|cjs|ts|tsx|mts|cts|jsx|sh|bash|py)$/i.test(token);
+}
 
 function runnerBase(token: string): string {
   const trimmed = token.replace(/^[(/]+/, "").replace(/[;|&)]+$/, "");
@@ -363,6 +389,18 @@ function runnerInvocations(body: string, scripts: Record<string, unknown> = {}):
           unverifiable = true;
         } else if (base === "yarn" && !YARN_BUILTINS.has(sub)) {
           target = sub;
+        } else if ((base === "pnpm" || base === "bun") && sub) {
+          // Bare implicit script invocation: real `pnpm <script>` and `bun <script>`
+          // (no `run`) execute the same-named package script (verified empirically).
+          // Trace it when the token names a local script and is neither a builtin
+          // subcommand nor file-like (file operands are handled by the interpreter
+          // file scan). Builtin/file tokens fall through untraced here.
+          const cleaned = cleanRefToken(sub);
+          const builtins = base === "pnpm" ? PNPM_BUILTINS : BUN_BUILTINS;
+          if (cleaned && cleaned in scripts && !builtins.has(cleaned) && !isFileLikeToken(cleaned)) {
+            target = cleaned;
+            kind = "script";
+          }
         }
       }
       const last = Math.max(i, Math.min(end, tokens.length - 1));
@@ -435,6 +473,123 @@ function hasDynamicRunnerRef(body: string, scripts: Record<string, unknown> = {}
   return false;
 }
 
+const INTERPRETER_NAMES = new Set(["node", "bun", "deno", "sh", "bash", "python", "python3"]);
+/** Interpreter flags that consume the following token as their value (`node -e <expr>`, `sh -c <cmd>`, `python -m <mod>`, …). */
+const INTERPRETER_VALUE_FLAGS = new Set(["-e", "--eval", "--print", "-p", "-r", "--require", "--loader", "--conditions", "-m", "--module", "-c", "--input-type"]);
+function isInterpreterBase(base: string): boolean {
+  return INTERPRETER_NAMES.has(base) || /^python(?:3)?(?:\.\d+)?$/.test(base);
+}
+function cleanOperandToken(token: string): string {
+  return token.replace(/^[()]+/, "").replace(/[()]+$/, "");
+}
+/**
+ * Local file operands invoked by interpreter command lines in `body`
+ * (`node evil.js`, `bun ./evil.js`, `sh x.sh`, `python x.py`, `deno run x.ts`),
+ * plus command-position direct file executions (`./evil.sh`). Extraction runs
+ * on the dequoted token stream, so quoted operands are found too.
+ */
+function interpreterFileOperands(body: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string | undefined): void => {
+    if (!raw) return;
+    const token = cleanOperandToken(raw);
+    if (!token || token.includes("$") || token.includes("`") || token.startsWith("-")) return;
+    if (!/\.(?:js|mjs|cjs|ts|tsx|mts|cts|jsx|sh|bash|py)$/i.test(token)) return;
+    if (!seen.has(token)) { seen.add(token); out.push(token); }
+  };
+  for (const tokens of bodySegmentTokens(body)) {
+    if (tokens[0]) add(tokens[0]); // direct file execution in command position
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (!token) continue;
+      const base = runnerBase(token);
+      if (!isInterpreterBase(base)) continue;
+      let j = i + 1;
+      // `bun run <script>` is a runner script reference (traced elsewhere), not a file operand.
+      if (base === "bun") {
+        let k = j;
+        while (k < tokens.length && tokens[k]!.startsWith("-") && tokens[k] !== "--") k += 1;
+        if (tokens[k] === "run" || tokens[k] === "run-script") continue;
+      }
+      while (j < tokens.length) {
+        const t = tokens[j]!;
+        if (t === "--") { j += 1; break; }
+        if (!t.startsWith("-")) break;
+        j += INTERPRETER_VALUE_FLAGS.has(t) ? 2 : 1;
+      }
+      // `deno run <file>` executes a file, unlike `bun run <script>`.
+      if (base === "deno" && tokens[j] === "run") j += 1;
+      add(tokens[j]);
+    }
+  }
+  // Regex fallback for interpreter invocations embedded in code strings
+  // (`execSync("node b.js")` inside a scanned JS file), where whitespace
+  // tokenization of the surrounding code hides the interpreter token.
+  const re = /(?:^|[\s(=,;])(?:node|bun|deno|sh|bash|python(?:3)?(?:\.\d+)?)\s+(?:-\S+\s+)*([^\s'"`([{,;|&]+?\.(?:js|mjs|cjs|ts|tsx|mts|cts|jsx|sh|bash|py))\b/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(normalizeBody(body))) !== null) add(m[1]);
+  return out;
+}
+/** Resolve a relative file operand under `rootDir`; null when absolute, escaping, or dynamic. */
+function resolveOperandUnderRoot(rootDir: string, token: string): string | null {
+  if (!token || token.startsWith("/") || token.startsWith("\\") || /^[A-Za-z]:/.test(token) || token.includes("$") || token.includes("`")) return null;
+  const resolved = resolve(rootDir, token);
+  const prefix = rootDir.endsWith(sep) ? rootDir : rootDir + sep;
+  return resolved.startsWith(prefix) ? resolved : null;
+}
+function readFileCapped(path: string, maxBytes: number): string | null {
+  let fd: number | undefined;
+  try {
+    fd = fsOpen(path, "r");
+    const buf = Buffer.alloc(maxBytes);
+    const bytes = fsReadSync(fd, buf, 0, maxBytes, 0);
+    return buf.toString("utf8", 0, bytes);
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) { try { fsClose(fd); } catch { /* ignore */ } }
+  }
+}
+/**
+ * Taint scan of one interpreter file operand: blocked patterns in its contents,
+ * runner references from the file to blocked scripts, and (depth-bounded,
+ * cycle-safe) further interpreter file operands inside the file. Missing or
+ * unreadable files are ignored — the runtime will fail honestly. Residual:
+ * dynamically constructed code (`eval`, computed `import()`, string-built
+ * commands) inside a file cannot be statically traced.
+ */
+function scanFileTaint(absPath: string, displayToken: string, scripts: Record<string, unknown>, rootDir: string, fileSeen: Set<string>, depth: number): string | null {
+  const key = `${depth}:${absPath}`;
+  if (fileSeen.has(key)) return null;
+  fileSeen.add(key);
+  const content = readFileCapped(absPath, MAX_SCANNED_FILE_BYTES);
+  if (content === null) return null;
+  if (matchesBlocked(content)) {
+    const term = BLOCKED_RE.exec(content)?.[0] ?? BLOCKED_RE.exec(normalizeBody(content))?.[0] ?? "";
+    return `invokes file "${displayToken}" whose contents match a blocked E2E pattern${term ? ` ("${term}")` : ""}`;
+  }
+  for (const ref of referencedScriptNames(content, scripts)) {
+    const out = blockedReasonFor(ref, scripts, new Set(), 0, freshBudget(), new Map(), rootDir, fileSeen);
+    if (out.reason) return `invokes file "${displayToken}" which references blocked script "${ref}": ${out.reason}`;
+  }
+  if (depth < MAX_FILE_SCAN_DEPTH) {
+    const taint = interpreterTaintReason(content, scripts, rootDir, fileSeen, depth + 1);
+    if (taint) return `invokes file "${displayToken}" which transitively ${taint}`;
+  }
+  return null;
+}
+/** Returns a taint description when `body` invokes a tainted local interpreter file, else null. */
+function interpreterTaintReason(body: string, scripts: Record<string, unknown>, rootDir: string, fileSeen: Set<string>, depth = 0): string | null {
+  for (const operand of interpreterFileOperands(body)) {
+    const resolved = resolveOperandUnderRoot(rootDir, operand);
+    if (!resolved) continue;
+    const taint = scanFileTaint(resolved, operand, scripts, rootDir, fileSeen, depth);
+    if (taint) return taint;
+  }
+  return null;
+}
+
 function isLifecycleDuplicate(name: string, present: ReadonlySet<string>): boolean {
   const base = /^(?:pre|post)(.+)$/.exec(name)?.[1];
   return base !== undefined && present.has(base);
@@ -474,6 +629,8 @@ function blockedReasonFor(
   depth: number,
   budget: ExpansionBudget,
   memo: CleanMemo,
+  rootDir: string | null = null,
+  fileSeen: Set<string> = new Set(),
 ): BlockedOutcome {
   if (path.has(name)) {
     return {
@@ -513,13 +670,26 @@ function blockedReasonFor(
     };
   }
 
+  // Interpreter file indirection (`node evil.js`): a referenced local file whose
+  // contents are tainted blocks this script. Checked before the clean memo is
+  // written below, so memo hits imply the file scan passed too.
+  if (rootDir) {
+    const taint = interpreterTaintReason(scriptBody(scripts, name), scripts, rootDir, fileSeen);
+    if (taint) {
+      return {
+        reason: `script "${name}" is blocked by E2E policy because it ${taint}`,
+        shortcutUsed: false,
+      };
+    }
+  }
+
   let shortcutUsed = false;
   const nextPath = new Set(path);
   nextPath.add(name);
   for (const prefix of ["pre", "post"] as const) {
     const lifecycle = `${prefix}${name}`;
     if (lifecycle in scripts) {
-      const out = blockedReasonFor(lifecycle, scripts, nextPath, depth + 1, budget, memo);
+      const out = blockedReasonFor(lifecycle, scripts, nextPath, depth + 1, budget, memo, rootDir, fileSeen);
       shortcutUsed = shortcutUsed || out.shortcutUsed;
       if (out.reason) {
         return {
@@ -530,7 +700,7 @@ function blockedReasonFor(
     }
   }
   for (const ref of referencedScriptNames(scriptBody(scripts, name), scripts)) {
-    const out = blockedReasonFor(ref, scripts, nextPath, depth + 1, budget, memo);
+    const out = blockedReasonFor(ref, scripts, nextPath, depth + 1, budget, memo, rootDir, fileSeen);
     shortcutUsed = shortcutUsed || out.shortcutUsed;
     if (out.reason) {
       return {
@@ -633,7 +803,7 @@ function analyzeChecks(targetCwd: string): CheckAnalysis {
     if (isDirectlyBlocked(name, scriptsMap)) {
       reason = directBlockedReason(name, scriptsMap);
     } else if (whitelistedSet.has(name)) {
-      reason = blockedReasonFor(name, scriptsMap, new Set(), 0, freshBudget(), memo).reason;
+      reason = blockedReasonFor(name, scriptsMap, new Set(), 0, freshBudget(), memo, rootDir).reason;
     }
     if (reason) {
       blockedEntries.push({ name, reason });
@@ -642,7 +812,7 @@ function analyzeChecks(targetCwd: string): CheckAnalysis {
   }
 
   const safeWhitelisted = whitelistedPresent.filter(
-    (name) => blockedReasonFor(name, scriptsMap, new Set(), 0, freshBudget(), memo).reason === null,
+    (name) => blockedReasonFor(name, scriptsMap, new Set(), 0, freshBudget(), memo, rootDir).reason === null,
   );
 
   return {
@@ -773,14 +943,27 @@ function truncateDetail(text: string, maxChars = MAX_DETAIL_CHARS): string {
   return `${headText}\n${marker}\n${tailText}`;
 }
 
-/** Split a script body on `&&`/`||`/`;`/newlines outside quotes (simple single/double-quote state machine, backslash escapes respected outside single quotes). */
+/** Split a script body on `&&`/`||`/`;`/newlines outside quotes (simple single/double-quote state machine, backslash escapes respected outside single quotes; `$'…'` ANSI-C quoting tracked as a quoted span where `\` escapes the next char, including `'`). */
 function splitShellSegments(body: string): string[] {
   const segments: string[] = [];
   let current = "";
   let inSingle = false;
   let inDouble = false;
+  let inAnsiC = false;
   for (let i = 0; i < body.length; i += 1) {
     const ch = body[i]!;
+    if (inAnsiC) {
+      if (ch === "\\" && i + 1 < body.length) { current += ch + body[i + 1]; i += 1; continue; }
+      if (ch === "'") inAnsiC = false;
+      current += ch;
+      continue;
+    }
+    if (ch === "$" && body[i + 1] === "'" && !inSingle && !inDouble) {
+      inAnsiC = true;
+      current += ch + body[i + 1];
+      i += 1;
+      continue;
+    }
     if (ch === "\\" && !inSingle && i + 1 < body.length) {
       current += ch + body[i + 1];
       i += 1;
@@ -822,12 +1005,19 @@ function splitShellSegments(body: string): string[] {
   return segments.map((s) => s.trim()).filter((s) => s.length > 0);
 }
 
-/** True when the segment contains a `>` redirection or `|` pipe outside quotes. */
+/** True when the segment contains a `>` redirection or `|` pipe outside quotes (`$'…'` ANSI-C spans count as quoted). */
 function hasUnquotedPipeOrRedirect(segment: string): boolean {
   let inSingle = false;
   let inDouble = false;
+  let inAnsiC = false;
   for (let i = 0; i < segment.length; i += 1) {
     const ch = segment[i]!;
+    if (inAnsiC) {
+      if (ch === "\\") i += 1;
+      else if (ch === "'") inAnsiC = false;
+      continue;
+    }
+    if (ch === "$" && segment[i + 1] === "'" && !inSingle && !inDouble) { inAnsiC = true; i += 1; continue; }
     if (ch === "\\" && !inSingle) {
       i += 1;
       continue;
@@ -864,36 +1054,144 @@ function hasMaskedExit(body: string): boolean {
   return /\|\|\s*(?:true\b|:|exit\s+0\b)/.test(body);
 }
 
+type TimeoutKind = "script" | "overall";
+
 interface RunResult {
   code: number;
   out: string;
   timedOut: boolean;
+  timeoutKind: TimeoutKind | null;
   bufferExceeded: boolean;
   commandNotFound: boolean;
+  aborted: boolean;
 }
 
-function run(cmd: string, args: string[], cwd: string, timeoutMs = SCRIPT_TIMEOUT_MS): Promise<RunResult> {
+/** Kill a child's whole process group (posix: negative pid; windows: taskkill tree). Grandchildren (npm→sh→node→sleep) share the group when spawned detached, so they cannot survive as orphans. */
+function killProcessGroupByPid(pid: number, force: boolean): void {
+  if (process.platform === "win32") {
+    try {
+      const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore" });
+      killer.on("error", () => { /* best effort */ });
+    } catch { /* best effort */ }
+    return;
+  }
+  const signal: NodeJS.Signals = force ? "SIGKILL" : "SIGTERM";
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    try { process.kill(pid, signal); } catch { /* already gone */ }
+  }
+}
+function pidAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
+}
+function processGroupAlive(pid: number): boolean {
+  if (pidAlive(pid)) return true;
+  try { process.kill(-pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
+}
+
+/** opts.timeoutMs ?? $HAQI_VERIFY_TIMEOUT_MS ?? default overall budget. */
+function resolveOverallTimeoutMs(optsTimeoutMs: number | undefined): number {
+  if (optsTimeoutMs !== undefined && Number.isFinite(optsTimeoutMs) && optsTimeoutMs > 0) return Math.floor(optsTimeoutMs);
+  const env = Number(process.env.HAQI_VERIFY_TIMEOUT_MS);
+  if (Number.isFinite(env) && env > 0) return Math.floor(env);
+  return DEFAULT_OVERALL_TIMEOUT_MS;
+}
+
+/**
+ * Run a command with a manual timer (not execFile's timeout, which kills only
+ * the direct child). On timeout/abort the child's process group gets SIGTERM,
+ * then SIGKILL after KILL_GRACE_MS if anything in the group is still alive.
+ * `registerKill` hands runVerification a callback to abort the active child on
+ * SIGINT/SIGTERM; it is called with null when the child finishes.
+ */
+function run(
+  cmd: string,
+  args: string[],
+  cwd: string,
+  timeoutMs = SCRIPT_TIMEOUT_MS,
+  timeoutKind: TimeoutKind = "script",
+  registerKill?: (fn: (() => void) | null) => void,
+): Promise<RunResult> {
   return new Promise((resolve) => {
-    execFile(cmd, args, { cwd, timeout: timeoutMs, maxBuffer: RUN_MAX_BUFFER }, (err, stdout, stderr) => {
-      const out = `${stdout ?? ""}${stderr ?? ""}`;
-      if (!err) {
-        resolve({ code: 0, out, timedOut: false, bufferExceeded: false, commandNotFound: false });
+    let timedOut = false;
+    let aborted = false;
+    let bufferExceeded = false;
+    let commandNotFound = false;
+    let settled = false;
+    let graceTimer: NodeJS.Timeout | undefined;
+    let timeoutTimer: NodeJS.Timeout | undefined;
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    const child: ChildProcess = spawn(cmd, args, {
+      cwd,
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const pid = child.pid;
+    const terminate = (force = false): void => {
+      if (pid === undefined) return;
+      if (!force && process.platform !== "win32") {
+        // Freeze the group first: a shell waiting on a foreground child defers
+        // SIGTERM until that child exits, then would happily run the next
+        // command (e.g. touch a marker) before any grace-period SIGKILL.
+        // SIGSTOP makes the whole tree inert; SIGTERM is then pending and the
+        // grace SIGKILL finishes it.
+        try { process.kill(-pid, "SIGSTOP"); } catch { /* already gone */ }
+      }
+      killProcessGroupByPid(pid, force);
+      if (!force && !graceTimer) {
+        graceTimer = setTimeout(() => {
+          // Leader may be gone while grandchildren linger in the group.
+          if (processGroupAlive(pid)) killProcessGroupByPid(pid, true);
+        }, KILL_GRACE_MS);
+      }
+    };
+    const collect = (chunks: Buffer[], chunk: Buffer, counted: { bytes: number }): void => {
+      if (counted.bytes >= RUN_MAX_BUFFER) {
+        if (!bufferExceeded) { bufferExceeded = true; terminate(true); }
         return;
       }
-      const error = err as NodeJS.ErrnoException & { killed?: boolean };
-      const bufferExceeded = error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
-      const commandNotFound = error.code === "ENOENT";
-      const timedOut = !bufferExceeded && (error.code === "ETIMEDOUT" || error.killed === true);
+      const slice = counted.bytes + chunk.length > RUN_MAX_BUFFER ? chunk.subarray(0, RUN_MAX_BUFFER - counted.bytes) : chunk;
+      chunks.push(Buffer.from(slice));
+      counted.bytes += chunk.length;
+      if (counted.bytes > RUN_MAX_BUFFER && !bufferExceeded) { bufferExceeded = true; terminate(true); }
+    };
+    const outCounter = { bytes: 0 };
+    const errCounter = { bytes: 0 };
+    child.stdout?.on("data", (chunk: Buffer) => collect(stdoutChunks, chunk, outCounter));
+    child.stderr?.on("data", (chunk: Buffer) => collect(stderrChunks, chunk, errCounter));
+    const finish = (exitCode: number | null): void => {
+      if (settled) return;
+      settled = true;
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (graceTimer) clearTimeout(graceTimer);
+      registerKill?.(null);
+      const out = `${Buffer.concat(stdoutChunks).toString("utf8")}${Buffer.concat(stderrChunks).toString("utf8")}`;
+      const wasTimedOut = !bufferExceeded && timedOut;
       let code: number;
       if (commandNotFound) code = 127;
-      else if (typeof error.code === "number") code = error.code;
+      else if (typeof exitCode === "number") code = exitCode;
       else code = 1;
-      resolve({ code, out, timedOut, bufferExceeded, commandNotFound });
+      resolve({ code, out, timedOut: wasTimedOut && !aborted, timeoutKind: wasTimedOut && !aborted ? timeoutKind : null, bufferExceeded, commandNotFound, aborted });
+    };
+    child.on("error", (err) => {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") commandNotFound = true;
+      finish(null);
     });
+    child.on("close", (code) => finish(code));
+    registerKill?.(() => { aborted = true; terminate(); });
+    timeoutTimer = setTimeout(() => { timedOut = true; terminate(); }, timeoutMs);
   });
 }
 
-function runNpmScript(name: string, cwd: string): Promise<RunResult> {
+function runNpmScript(
+  name: string,
+  cwd: string,
+  timeoutMs: number,
+  timeoutKind: TimeoutKind,
+  registerKill?: (fn: (() => void) | null) => void,
+): Promise<RunResult> {
   if (process.platform === "win32") {
     // execFile without a shell cannot launch npm.cmd (a batch file). Route
     // through cmd.exe with a joined command built only from a validated
@@ -903,13 +1201,15 @@ function runNpmScript(name: string, cwd: string): Promise<RunResult> {
         code: 1,
         out: `refusing to run script with unsafe name on win32: ${name}`,
         timedOut: false,
+        timeoutKind: null,
         bufferExceeded: false,
         commandNotFound: false,
+        aborted: false,
       });
     }
-    return run("cmd.exe", ["/d", "/s", "/c", `npm run ${name}`], cwd);
+    return run("cmd.exe", ["/d", "/s", "/c", `npm run ${name}`], cwd, timeoutMs, timeoutKind, registerKill);
   }
-  return run("npm", ["run", name], cwd);
+  return run("npm", ["run", name], cwd, timeoutMs, timeoutKind, registerKill);
 }
 
 /**
@@ -917,8 +1217,11 @@ function runNpmScript(name: string, cwd: string): Promise<RunResult> {
  * upward from targetCwd to the git-root boundary; scripts run with cwd = its dir);
  * records skipped/blocked honestly. Never runs Playwright/E2E unless allowE2e.
  */
-export async function runVerification(targetCwd: string, opts: { allowE2e?: boolean } = {}): Promise<CheckResult[]> {
+export async function runVerification(targetCwd: string, opts: { allowE2e?: boolean; timeoutMs?: number } = {}): Promise<CheckResult[]> {
   const allowE2e = opts.allowE2e ?? false;
+  /** Overall deadline for the whole call: opts.timeoutMs ?? $HAQI_VERIFY_TIMEOUT_MS ?? 900_000. */
+  const overallTimeoutMs = resolveOverallTimeoutMs(opts.timeoutMs);
+  const deadline = Date.now() + overallTimeoutMs;
   const analysis = analyzeChecks(targetCwd);
   const results: CheckResult[] = [];
 
@@ -962,11 +1265,46 @@ export async function runVerification(targetCwd: string, opts: { allowE2e?: bool
   }
 
   const runCwd = analysis.rootDir ?? targetCwd;
-  for (const name of toRun) {
-    const { code, out, timedOut, bufferExceeded, commandNotFound } = await runNpmScript(name, runCwd);
+  // SIGINT/SIGTERM forwarding: kill the active child's process group and let
+  // the current check resolve as failed; any CLI-level handler still decides
+  // process exit (this library never exits the process itself). Listeners are
+  // removed when the loop finishes.
+  let activeKill: (() => void) | null = null;
+  let receivedSignal: string | null = null;
+  const onSignal = (signal: string): void => {
+    if (!receivedSignal) receivedSignal = signal;
+    try { activeKill?.(); } catch { /* best effort */ }
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  const skipRemaining = (fromIdx: number, detail: string): void => {
+    for (let k = fromIdx; k < toRun.length; k += 1) {
+      results.push({ name: toRun[k]!, command: null, status: "skipped", detail });
+    }
+  };
+  try {
+  for (let idx = 0; idx < toRun.length; idx += 1) {
+    const name = toRun[idx]!;
+    if (receivedSignal) {
+      skipRemaining(idx, `aborted by ${receivedSignal} during verification — script not run`);
+      break;
+    }
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      skipRemaining(idx, `overall verification deadline exceeded (${overallTimeoutMs}ms budget exhausted) — script not run`);
+      break;
+    }
+    const perScriptMs = Math.min(SCRIPT_TIMEOUT_MS, remainingMs);
+    const timeoutKind: TimeoutKind = perScriptMs < SCRIPT_TIMEOUT_MS ? "overall" : "script";
+    const { code, out, timedOut, timeoutKind: firedTimeoutKind, bufferExceeded, commandNotFound, aborted } =
+      await runNpmScript(name, runCwd, perScriptMs, timeoutKind, (fn) => { activeKill = fn; });
     const notes: string[] = [];
-    if (timedOut) {
-      notes.push(`timeout: command timed out after ${SCRIPT_TIMEOUT_MS / 1000}s (${SCRIPT_TIMEOUT_MS}ms)`);
+    if (aborted) {
+      notes.push(`aborted: ${receivedSignal ?? "SIGTERM"} received during verification — child process group killed; check marked failed`);
+    } else if (timedOut) {
+      notes.push(firedTimeoutKind === "overall"
+        ? `timeout: overall verification deadline exceeded — command timed out after ${perScriptMs}ms (overall budget ${overallTimeoutMs}ms exhausted)`
+        : `timeout: command timed out after ${perScriptMs / 1000}s (${perScriptMs}ms)`);
     }
     if (bufferExceeded) {
       notes.push(
@@ -993,7 +1331,7 @@ export async function runVerification(targetCwd: string, opts: { allowE2e?: bool
     }
     detail = `${prefix}${detail}${suffix}`;
     const status: CheckResult["status"] =
-      commandNotFound || (noOp && code === 0) ? "skipped" : code === 0 ? "passed" : "failed";
+      aborted ? "failed" : commandNotFound || (noOp && code === 0) ? "skipped" : code === 0 ? "passed" : "failed";
     results.push({
       name,
       command: `npm run ${name}`,
@@ -1001,6 +1339,15 @@ export async function runVerification(targetCwd: string, opts: { allowE2e?: bool
       exitCode: code,
       detail,
     });
+    if (aborted || receivedSignal) {
+      skipRemaining(idx + 1, `aborted by ${receivedSignal ?? "SIGTERM"} during verification — script not run`);
+      break;
+    }
+  }
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    activeKill = null;
   }
   return results;
 }

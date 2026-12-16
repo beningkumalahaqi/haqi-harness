@@ -10,7 +10,7 @@
 - `.pi/` alone is NOT isolation: Pi also loads `~/.pi/agent` (skills, extensions,
   SYSTEM.md, AGENTS.md) and merges project+user settings.
 - Strongest supported mechanism: SDK `createAgentSession` with
-  - `agentDir` = `<harness>/.pi-agent/` (local; sessions/settings/auth live here)
+  - `agentDir` = `<harness>/.pi-agent/` (local; sessions/auth/models live here; SDK settings are in-memory via `SettingsManager.inMemory`, and `.pi-agent/settings.json` is used only by `haqi pi` subprocess mode)
   - Custom `ResourceLoader` (SDK "full control" pattern): extensions/prompts/themes
     always empty; skills = only the routed agent's selected skills parsed from
     `<harness>/skills/<agent>/`; system prompt = agent prompt + target context files

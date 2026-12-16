@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { closeSync, constants, createReadStream, fstatSync, openSync, type Stats } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import type { SpecialistId } from "./agents.js";
@@ -79,7 +79,11 @@ export class WorkflowController {
    * Internal paths call the private *Impl methods directly, never the publics.
    */
   private tail: Promise<void> = Promise.resolve();
-  private workflowAls = new AsyncLocalStorage<boolean>();
+  // Mutable store (not a bare boolean): detached async branches created inside
+  // an operation inherit this same object; flipping `active` off in the
+  // finally below means their late calls after completion are judged by the
+  // mutex/run lock normally instead of being falsely rejected as re-entrant.
+  private workflowAls = new AsyncLocalStorage<{ active: boolean }>();
 
   private exclusive<T>(fn: () => Promise<T>): Promise<T> {
     const result = this.tail.then(fn);
@@ -91,7 +95,7 @@ export class WorkflowController {
   }
 
   private runExclusive<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.workflowAls.getStore()) {
+    if (this.workflowAls.getStore()?.active) {
       return Promise.reject(new Error("re-entrant workflow call from within a runner/verifier callback is not supported"));
     }
     // Mutex BEFORE the cross-process lock: a same-process concurrent call queues
@@ -100,7 +104,18 @@ export class WorkflowController {
     // check above runs at call time; fn itself executes inside als.run once the
     // run lock is held, so nested calls from runner/verifier callbacks (which
     // inherit this async context) are still detected.
-    return this.exclusive(() => withWorkflowLock(() => this.workflowAls.run(true, fn)));
+    return this.exclusive(() =>
+      withWorkflowLock(() => {
+        const store = { active: true };
+        return this.workflowAls.run(store, async () => {
+          try {
+            return await fn();
+          } finally {
+            store.active = false;
+          }
+        });
+      }),
+    );
   }
 
   private save(record: WorkflowRecord, note?: string): void {
@@ -241,7 +256,8 @@ export class WorkflowController {
    * once per capture; falls back to targetCwd outside a repo) — joining with a
    * subdir targetCwd would double the subdir (src/src/...) and hash MISSING.
    * Files stream through the hash (never read whole into memory); non-regular
-   * files (FIFO/device/...) are hashed from metadata only and never opened.
+   * files (FIFO/device/...) are identified via fstat on a non-blocking handle
+   * and hashed from metadata only, never streamed.
    */
   private async hashFiles(cwd: string, paths: string[]): Promise<Record<string, string>> {
     const base = (await execGit(cwd, ["rev-parse", "--show-toplevel"]))?.trim() || cwd;
@@ -256,33 +272,98 @@ export class WorkflowController {
     return hashes;
   }
 
-  private async hashPath(fullPath: string): Promise<string> {
-    const st = await stat(fullPath); // follows symlinks; throws -> caller records MISSING
-    if (st.isDirectory()) return this.hashDirectory(fullPath);
-    if (!st.isFile()) {
-      // FIFO/socket/device: opening could block forever or stream unboundedly
-      // (e.g. /dev/zero) — metadata is a safe change signal.
-      return createHash("sha256").update(`nonfile:${st.size}:${st.mtimeMs}`).digest("hex");
+  private closeQuietly(fd: number): void {
+    try {
+      closeSync(fd);
+    } catch {
+      /* already closed */
     }
-    return this.hashRegularFile(fullPath, st);
   }
 
-  /** Stream-hash a regular file. >512MB: hash only the first 64MB plus size+mtime (bounded memory/time). */
-  private async hashRegularFile(fullPath: string, st: { size: number; mtimeMs: number }): Promise<string> {
-    const cap = st.size > HASH_STREAM_LIMIT_BYTES ? HASH_PREFIX_BYTES : Number.POSITIVE_INFINITY;
+  /**
+   * Open by handle FIRST (O_RDONLY|O_NONBLOCK, plus O_NOFOLLOW where available),
+   * then fstat the handle: the file type/size/mtime used below describe the very
+   * inode being streamed, so a path swap between stat and open (e.g. to a FIFO
+   * or /dev/zero) cannot redirect the hash or hang it — O_NONBLOCK makes opening
+   * a FIFO return immediately instead of blocking for a writer. Throws ->
+   * caller records MISSING. Ownership of the fd passes to the caller.
+   */
+  private openAndFstat(fullPath: string): { fd: number; st: Stats } {
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+    const fd = openSync(fullPath, flags);
+    try {
+      return { fd, st: fstatSync(fd, { bigint: false }) };
+    } catch (err) {
+      this.closeQuietly(fd);
+      throw err;
+    }
+  }
+
+  private nonFileHash(st: { size: number; mtimeMs: number }): string {
+    // FIFO/socket/device: opening for reads could block forever or stream
+    // unboundedly (e.g. /dev/zero) — metadata is a safe change signal.
+    return createHash("sha256").update(`nonfile:${st.size}:${st.mtimeMs}`).digest("hex");
+  }
+
+  private async hashPath(fullPath: string): Promise<string> {
+    const { fd, st } = this.openAndFstat(fullPath); // throws -> caller records MISSING
+    if (st.isDirectory()) {
+      this.closeQuietly(fd);
+      return this.hashDirectory(fullPath);
+    }
+    if (!st.isFile()) {
+      this.closeQuietly(fd);
+      return this.nonFileHash(st);
+    }
+    return this.streamHashHandle(fd, st);
+  }
+
+  /**
+   * Open + fstat + stream a path expected to be a regular file (directory
+   * entries). A race swap to a non-regular file hashes from fstat metadata
+   * instead of streaming whatever now lives at the path.
+   */
+  private async hashRegularFile(fullPath: string): Promise<string> {
+    const { fd, st } = this.openAndFstat(fullPath);
+    if (!st.isFile()) {
+      this.closeQuietly(fd);
+      return this.nonFileHash(st);
+    }
+    return this.streamHashHandle(fd, st);
+  }
+
+  /**
+   * Stream-hash from an already-open handle (autoClose transfers fd ownership
+   * to the stream). Size/mtime come from the handle's fstat. >512MB at open:
+   * hash only the first 64MB plus size+mtime (bounded memory/time). The byte
+   * cap is also enforced against growth during streaming (a file that grows
+   * past the limit mid-hash still stops at the cap).
+   */
+  private async streamHashHandle(fd: number, st: { size: number; mtimeMs: number }): Promise<string> {
+    const cap = st.size > HASH_STREAM_LIMIT_BYTES ? HASH_PREFIX_BYTES : HASH_STREAM_LIMIT_BYTES;
+    let stream: ReturnType<typeof createReadStream>;
+    try {
+      // fd is provided, so the path argument is ignored by the stream.
+      stream = createReadStream("", { fd, autoClose: true });
+    } catch (err) {
+      this.closeQuietly(fd);
+      throw err;
+    }
     const hash = createHash("sha256");
     let seen = 0;
-    for await (const chunk of createReadStream(fullPath)) {
+    let overflow = false;
+    for await (const chunk of stream) {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       if (seen + buf.length > cap) {
-        hash.update(buf.subarray(0, cap - seen));
+        overflow = true;
+        hash.update(buf.subarray(0, Math.max(0, cap - seen)));
         seen = cap;
         break;
       }
       hash.update(buf);
       seen += buf.length;
     }
-    if (cap !== Number.POSITIVE_INFINITY) hash.update(`|size:${st.size}|mtime:${st.mtimeMs}`);
+    if (st.size > HASH_STREAM_LIMIT_BYTES || overflow) hash.update(`|size:${st.size}|mtime:${st.mtimeMs}`);
     return hash.digest("hex");
   }
 
@@ -302,7 +383,7 @@ export class WorkflowController {
       try {
         const entryPath = join(dirPath, name);
         const est = await stat(entryPath);
-        entryHash = est.isFile() ? await this.hashRegularFile(entryPath, est) : `nonfile:${est.size}:${est.mtimeMs}`;
+        entryHash = est.isFile() ? await this.hashRegularFile(entryPath) : `nonfile:${est.size}:${est.mtimeMs}`;
       } catch {
         entryHash = "MISSING";
       }
@@ -486,8 +567,17 @@ export class WorkflowController {
     return this.runExclusive(async () => {
       // Fresh-if-available: a caller-held snapshot may be stale; when a persisted
       // workflow with the same id exists, guards+flow run on the fresh record.
+      // A persisted DIFFERENT id means a newer workflow superseded this snapshot:
+      // refuse instead of letting the CAS-exempt different-id save overwrite it.
+      // No persisted file at all keeps the caller-record fallback.
       const persisted = loadWorkflow();
-      const target = persisted && persisted.id === record.id ? persisted : record;
+      if (persisted && persisted.id !== record.id) {
+        throw new Error(
+          `Cannot approve plan: persisted workflow ${persisted.id} does not match the supplied record ${record.id}; ` +
+            "the supplied snapshot is stale (a newer workflow superseded it) — reload before approving.",
+        );
+      }
+      const target = persisted ?? record;
       return this.approvePlanImpl(target);
     });
   }

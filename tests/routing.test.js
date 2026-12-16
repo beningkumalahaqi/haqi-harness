@@ -667,3 +667,114 @@ test("round4 fix7: hyphen/underscore-joined then is not a segment break", () => 
   // Underscore-joined signal words still score via the space-substituted copy.
   assert.equal(classifyTask("fix_typo_in_readme").agent, "karpathy");
 });
+
+// --- adversarial audit round 5 fixes ---
+
+test("round5 fix1: infra anchor is token-boundaried (infrared / fused token do not count)", () => {
+  const infrared = classifyTask("infrared frontend backend");
+  assert.equal(infrared.scores.pstack, 0); // backend (matt) alone
+  assert.equal(infrared.scores.matt, 2);
+  assert.equal(infrared.ambiguous, false);
+  assert.equal(infrared.clarificationNeeded, false);
+
+  // The FP span previously flipped this to pstack; now large(3)==typo(3) -> matt tie.
+  const flipped = classifyTask("large infrared frontend backend typo");
+  assert.equal(flipped.scores.pstack, 3);
+  assert.equal(flipped.agent, "matt");
+  assert.equal(flipped.ambiguous, true);
+
+  // Genuine infrastructure still anchors the span.
+  assert.equal(classifyTask("infrastructure frontend backend").scores.pstack, 2);
+  assert.equal(classifyTask("large infrastructure frontend backend typo").agent, "pstack");
+
+  // Fused token: substring anchors inside one word do not count.
+  assert.equal(classifyTask("frontendbackendinfra").scores.pstack, 0);
+});
+
+test("round5 fix2: span is suppressed when any constituting anchor is negated", () => {
+  const middle = classifyTask("frontend don't use backend infra");
+  assert.equal(middle.agent, "matt");
+  assert.equal(middle.scores.pstack, 0);
+  assert.equal(middle.clarificationNeeded, true);
+
+  const last = classifyTask("frontend backend, don't touch infra");
+  assert.equal(last.agent, "matt");
+  assert.equal(last.scores.pstack, 0);
+  assert.equal(last.scores.matt, 2); // backend before the negation still scores
+  assert.equal(last.clarificationNeeded, false);
+
+  // Positive control: no negation anywhere in the window -> span scores.
+  assert.ok(classifyTask("frontend backend infra").scores.pstack >= 2);
+});
+
+test("round5 fix3: chain suppression cannot ping-pong past the originating negation horizon", () => {
+  // Auditor case: typo sits beyond the chain anchored at the directly-suppressed hits.
+  const d = classifyTask("don't redesign migrate or rewrite the whole thing fix the bug typo");
+  assert.equal(d.agent, "karpathy");
+  assert.ok(d.scores.karpathy >= 3);
+  assert.equal(d.scores.pstack, 0);
+
+  // Spaced signal words every <=3 tokens must not re-arm the chain indefinitely.
+  const spaced = classifyTask("don't redesign aa comprehensive bb architecture cc migration dd typo");
+  assert.equal(spaced.agent, "karpathy");
+  assert.equal(spaced.scores.pstack, 0);
+
+  // One-hop chain still works (round-4 behavior preserved).
+  assert.equal(classifyTask("no need for any of the comprehensive redesign plans").scores.pstack, 0);
+});
+
+test("round5 fix4: specialist+to first-token rule applies only to single-token matches", () => {
+  // Multi-token purpose match starting at the first token after `to` now scores,
+  // exactly like the `quickly` variant.
+  const direct = classifyTask("don't use karpathy to fix the bug");
+  assert.equal(direct.agent, "matt");
+  assert.deepEqual(direct.scores, { karpathy: 0, matt: 2, pstack: 0 });
+  assert.equal(direct.clarificationNeeded, false);
+  assert.equal(direct.explicit, false);
+
+  const quickly = classifyTask("don't use karpathy to quickly fix the bug");
+  assert.deepEqual(quickly.scores, direct.scores);
+
+  const addEndpoint = classifyTask("don't use pstack to add endpoint service");
+  assert.ok(addEndpoint.scores.matt >= 2);
+
+  // Single-token first-after-to match is still suppressed.
+  const redesign = classifyTask("don't use matt to redesign");
+  assert.equal(redesign.scores.pstack, 0);
+  assert.equal(redesign.clarificationNeeded, true);
+
+  // Typo (token after `fix`) still scores.
+  const typo = classifyTask("don't use matt to fix typo");
+  assert.equal(typo.agent, "karpathy");
+  assert.deepEqual(typo.scores, { karpathy: 3, matt: 0, pstack: 0 });
+});
+
+test("round5 fix5: scored slice extends to the end of a token straddling the cap", () => {
+  const straddling = "x".repeat(49997) + " typo"; // typo starts at 49998, ends past the cap
+  assert.ok(straddling.length > 50000);
+  const d = classifyTask(straddling);
+  assert.equal(d.truncated, true);
+  assert.equal(d.agent, "karpathy");
+  assert.equal(d.scores.karpathy, 3);
+
+  // Ends exactly at the cap: not truncated, still scores.
+  const exact = classifyTask("x".repeat(49995) + " typo");
+  assert.equal(exact.truncated, false);
+  assert.equal(exact.agent, "karpathy");
+});
+
+test("round5 fix6: cap is measured post-normalization (NFKC expansion counts)", () => {
+  // 26009 raw chars (ﬀ ligatures) expand to >50k normalized chars -> truncated.
+  const d = classifyTask("\uFB00".repeat(26000) + " typo fix");
+  assert.equal(d.truncated, true);
+  // Whitespace collapse can pull a raw >cap task under the cap.
+  assert.equal(classifyTask("typo" + " ".repeat(60000) + "fix").truncated, false);
+});
+
+test("round5 perf: full-text scans stay linear on auth-dense 500KB input", () => {
+  const t0 = Date.now();
+  const d = classifyTask("auth ".repeat(100000)); // 500KB, risk scans full text past cap
+  assert.ok(Date.now() - t0 < 5000, `auth flood took ${Date.now() - t0}ms`);
+  assert.equal(d.risk, "high");
+  assert.equal(d.truncated, true);
+});
